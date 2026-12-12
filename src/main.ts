@@ -1,4 +1,5 @@
 import { ask, finish, open, type Ask, type Output, type Paths, type Probe } from "./channel.ts";
+import { detectHost, deriveHostAuthInfo, mergeCodexMeta, mergeHostAgents, normalizeStdin } from "./host.ts";
 import { getUsageFromStdin, isContextUnreported } from "./stdin.ts";
 import { addSubagentEfforts, parseTranscript } from "./transcript.ts";
 import { renderLines } from "./render/index.ts";
@@ -63,29 +64,44 @@ export interface Sources {
   columns: number | null;
 }
 
-export async function renderStdin(stdin: StdinData, config: HudConfig, { ask, files, paths, dataDir, now, columns }: Sources): Promise<Output> {
+export async function renderStdin(rawStdin: StdinData, config: HudConfig, { ask, files, paths, dataDir, now, columns }: Sources): Promise<Output> {
   // Labels follow the config being rendered, which for a preview isn't the saved one.
   setLanguage(config.language);
+  const host = detectHost(rawStdin, paths.host);
+  const baseStdin = normalizeStdin(rawStdin, host);
   const display = config.display;
-  const stdinUsage = getUsageFromStdin(stdin);
+  const initialStdinUsage = getUsageFromStdin(baseStdin, now);
   const facts: Probe[] = ["extra"];
   if (display.showMemoryUsage && config.lineLayout === "expanded") facts.push("memory");
   if (display.showUsage && display.externalUsagePath) facts.push("usage.read");
-  if (display.externalUsageWritePath && stdinUsage) facts.push("usage.target");
+  if (display.externalUsageWritePath && initialStdinUsage) facts.push("usage.target");
 
   const readTranscript = async (): Promise<TranscriptData> => {
-    const data = await parseTranscript(paths.transcript ?? "", dataDir);
+    const data = await parseTranscript(paths.transcript ?? "", dataDir, host);
     // Only the agents the line will show, since each lookup opens a file.
-    if (display.showAgents && display.showAgentEffort && paths.subagents) await addSubagentEfforts(paths.subagents, shownAgents(data.agents, now));
+    if (host === "claude" && display.showAgents && display.showAgentEffort && paths.subagents) {
+      await addSubagentEfforts(paths.subagents, shownAgents(data.agents, now));
+    }
     return data;
   };
-  const [answers, transcript, gitStatus] = await Promise.all([
+  const shouldReadTranscript = files && (host === "codex" || needsTranscript(config, baseStdin));
+  const [answers, rawTranscript, gitStatus] = await Promise.all([
     ask(facts),
-    files && needsTranscript(config, stdin) ? readTranscript() : EMPTY_TRANSCRIPT,
-    resolveVcsStatus(config, ask, stdin.cwd, stdin.workspace?.repo),
+    shouldReadTranscript ? readTranscript() : EMPTY_TRANSCRIPT,
+    resolveVcsStatus(config, ask, baseStdin.cwd, baseStdin.workspace?.repo),
   ]);
 
+  const stdin = host === "codex" ? mergeCodexMeta(baseStdin, rawTranscript.codexMeta) : baseStdin;
+  const transcript = host === "agy" ? mergeHostAgents(stdin, rawTranscript, now) : rawTranscript;
+  const stdinUsage = host === "codex" ? getUsageFromStdin(stdin, now) : initialStdinUsage;
+  const effectiveColumns = columns ?? (typeof stdin.terminal_width === "number" && stdin.terminal_width > 0 ? stdin.terminal_width : null);
+
   const usageData = display.showUsage ? resolveUsage(config, stdinUsage, answers["usage.read"], now) : null;
+  const hostAuth = deriveHostAuthInfo(stdin, transcript, host);
+  const authInfo = files && (display.showAuth || display.showAuthUser)
+    ? (host === "claude" ? readAuthInfo(paths.claudeJson) : hostAuth)
+    : null;
+
   const lines = renderLines({
     stdin,
     transcript,
@@ -100,8 +116,8 @@ export async function renderStdin(stdin: StdinData, config: HudConfig, { ask, fi
     memoryUsage: "memory" in answers ? getMemoryUsage(readMemory(answers.memory as MemoryFacts)) : null,
     config,
     extraLabel: extraCmdLabel(answers.extra),
-    authInfo: files && (display.showAuth || display.showAuthUser) ? readAuthInfo(paths.claudeJson) : null,
-  }, columns, now);
+    authInfo,
+  }, effectiveColumns, now);
   const snapshot = externalUsageSnapshot(answers["usage.target"] as UsageTarget, stdinUsage, now);
   return snapshot ? { lines, snapshot } : { lines };
 }

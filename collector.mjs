@@ -25,6 +25,19 @@ const expandHome = (p, home) => (p === '~' ? home : p.startsWith('~/') || p.star
 // os.homedir() reads this process's environment; a caller may pass another one.
 const homeOf = (env) => (process.platform === 'win32' ? env.USERPROFILE : env.HOME) || os.homedir();
 
+export function detectHostFromInput(input, explicitHost = null) {
+  if (explicitHost === 'claude' || explicitHost === 'agy' || explicitHost === 'codex') {
+    return explicitHost;
+  }
+  const product = typeof input?.product === 'string' ? input.product.trim().toLowerCase() : '';
+  if (product === 'antigravity' || product === 'agy') return 'agy';
+  if (product === 'codex') return 'codex';
+  if (typeof input?.conversation_id === 'string' && input.conversation_id.length > 0 && !input?.rate_limits) {
+    return 'agy';
+  }
+  return 'claude';
+}
+
 export function claudePaths(env = process.env, home = homeOf(env)) {
   const custom = env.CLAUDE_CONFIG_DIR?.trim();
   const configDir = custom ? path.resolve(expandHome(custom, home)) : path.join(home, '.claude');
@@ -38,6 +51,48 @@ export function claudePaths(env = process.env, home = homeOf(env)) {
     strippedDir: path.join(hudDir, 'stripped'),
     configPath: path.join(hudDir, 'config.json'),
     // Outside plugins/, which users often symlink across several config dirs, so it stays per-directory.
+    overridePath: path.join(configDir, 'claude-hud.json'),
+    undoPath: path.join(hudDir, 'config.undo.json'),
+    heartbeat: path.join(hudDir, 'heartbeat.json'),
+  };
+}
+
+/**
+ * Resolves paths for Claude Code, Antigravity CLI (`agy`), or Codex CLI (`codex`).
+ * Non-Claude hosts share ~/.claude/plugins/claude-hud/config.json as a fallback when they
+ * don't have their own config.json yet, while keeping data/, stripped/ and heartbeat isolated.
+ */
+export function hostPaths(host = 'claude', env = process.env, home = homeOf(env)) {
+  const claude = claudePaths(env, home);
+  if (host === 'claude') return { host: 'claude', ...claude };
+
+  let configDir;
+  if (host === 'agy') {
+    const custom = env.AGY_CONFIG_DIR?.trim();
+    configDir = custom ? path.resolve(expandHome(custom, home)) : path.join(home, '.gemini', 'antigravity-cli');
+  } else {
+    const custom = env.CODEX_HOME?.trim();
+    configDir = custom ? path.resolve(expandHome(custom, home)) : path.join(home, '.codex');
+  }
+
+  const hudDir = path.join(configDir, 'plugins', 'claude-hud');
+  const ownConfigPath = path.join(hudDir, 'config.json');
+  const configPath = fs.existsSync(ownConfigPath)
+    ? ownConfigPath
+    : fs.existsSync(claude.configPath)
+      ? claude.configPath
+      : ownConfigPath;
+
+  return {
+    host,
+    home,
+    configDir,
+    hudDir,
+    claudeJson: claude.claudeJson,
+    dataDir: path.join(hudDir, 'data'),
+    strippedDir: path.join(hudDir, 'stripped'),
+    configPath,
+    ownConfigPath,
     overridePath: path.join(configDir, 'claude-hud.json'),
     undoPath: path.join(hudDir, 'config.undo.json'),
     heartbeat: path.join(hudDir, 'heartbeat.json'),
@@ -59,8 +114,9 @@ export const samePath = (a, b) => {
  */
 export function logicPaths(paths, input) {
   const absolute = (p) => (typeof p === 'string' && path.isAbsolute(p) ? p : null);
-  const cwd = absolute(input?.cwd);
+  const cwd = absolute(input?.cwd ?? input?.workspace?.current_dir ?? input?.workspace?.project_dir);
   const transcript = absolute(input?.transcript_path);
+  const host = paths.host ?? detectHostFromInput(input);
   const user = { claudeMd: path.join(paths.configDir, 'CLAUDE.md'), rules: path.join(paths.configDir, 'rules'),
     settings: path.join(paths.configDir, 'settings.json') };
   let project = null;
@@ -73,18 +129,58 @@ export function logicPaths(paths, input) {
       rules: own ? path.join(dir, 'rules') : null, settings: own ? path.join(dir, 'settings.json') : null,
       localSettings: path.join(dir, 'settings.local.json') };
   }
+
+  let agy = null;
+  if (host === 'agy') {
+    agy = {
+      settings: path.join(paths.configDir, 'settings.json'),
+      mcpDir: path.join(paths.configDir, 'mcp'),
+      rules: path.join(paths.home, '.gemini', 'rules'),
+      projectGeminiMd: cwd ? path.join(cwd, 'GEMINI.md') : null,
+      projectAgentsMd: cwd ? path.join(cwd, 'AGENTS.md') : null,
+      projectRules: cwd ? path.join(cwd, '.agents', 'rules') : null,
+      projectGeminiRules: cwd ? path.join(cwd, '.gemini', 'rules') : null,
+    };
+  }
+
+  let codex = null;
+  if (host === 'codex') {
+    const projectCodexDir = cwd ? path.join(cwd, '.codex') : null;
+    const ownProject = projectCodexDir ? !samePath(projectCodexDir, paths.configDir) : false;
+    codex = {
+      configToml: path.join(paths.configDir, 'config.toml'),
+      hooksJson: path.join(paths.configDir, 'hooks.json'),
+      agentsMd: path.join(paths.configDir, 'AGENTS.md'),
+      rules: path.join(paths.configDir, 'rules'),
+      projectConfigToml: ownProject ? path.join(projectCodexDir, 'config.toml') : null,
+      projectAgentsMd: cwd ? path.join(cwd, 'AGENTS.md') : null,
+      projectAgentsOverrideMd: cwd ? path.join(cwd, 'AGENTS.override.md') : null,
+      projectRules: ownProject ? path.join(projectCodexDir, 'rules') : null,
+    };
+  }
+
   return {
+    ...(host !== 'claude' ? { host } : {}),
     data: paths.dataDir, config: paths.configPath, override: paths.overridePath, heartbeat: paths.heartbeat, claudeJson: paths.claudeJson,
-    user, project, transcript,
-    subagents: transcript && path.join(path.dirname(transcript), path.basename(transcript, '.jsonl'), 'subagents'),
+    user, project,
+    ...(agy ? { agy } : {}),
+    ...(codex ? { codex } : {}),
+    transcript,
+    subagents: host === 'claude' && transcript ? path.join(path.dirname(transcript), path.basename(transcript, '.jsonl'), 'subagents') : null,
   };
 }
 
 /** The read grants for a cage run: logic's own code and every path in `named`. Rule counting walks real paths, so rules dirs add their targets. */
 export function readGrants(root, named) {
-  const flat = (value) => (value && typeof value === 'object' ? Object.values(value).flatMap(flat) : typeof value === 'string' ? [value] : []);
-  const grants = [root, ...flat(named)];
-  for (const rules of [named.user?.rules, named.project?.rules].filter(Boolean)) {
+  const { host: _host, ...pathValues } = named ?? {};
+  const flat = (value) => (value && typeof value === 'object' ? Object.values(value).flatMap(flat) : typeof value === 'string' && path.isAbsolute(value) ? [value] : []);
+  const grants = [root, ...flat(pathValues)];
+  const ruleDirs = [
+    named?.user?.rules, named?.project?.rules,
+    named?.agy?.rules, named?.agy?.projectRules, named?.agy?.projectGeminiRules,
+    named?.codex?.rules, named?.codex?.projectRules,
+  ].filter(Boolean);
+  for (const rules of ruleDirs) {
     try { grants.push(fs.realpathSync(rules)); } catch { /* missing */ }
   }
   return [...new Set(grants)];
@@ -626,6 +722,302 @@ export function createProbes({ cwd, argv = process.argv, env = process.env, usag
   // hud.mjs calls this once logic's Node is starting, so `early` (see probesToStart) runs meanwhile.
   ask.start = () => early.forEach(once);
   return ask;
+}
+
+// ---- Codex session discovery & multi-window session binding
+
+const CODEX_SESSION_ID_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
+const ROLLOUT_HEADER_BYTES = 64 * 1024;
+const rolloutHeaderCache = new Map();
+
+function extractJsonStringField(text, field) {
+  const re = new RegExp(`"${field}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"`);
+  const m = re.exec(text);
+  if (!m) return null;
+  try {
+    return JSON.parse(`"${m[1]}"`);
+  } catch {
+    return m[1];
+  }
+}
+
+function normalizeDir(dir) {
+  if (!dir || typeof dir !== 'string') return null;
+  try {
+    return fs.realpathSync(dir);
+  } catch {
+    return path.resolve(dir);
+  }
+}
+
+function isSameOrSubdir(child, parent) {
+  if (!child || !parent) return false;
+  if (child === parent) return true;
+  const rel = path.relative(parent, child);
+  return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function readRolloutHeader(filePath, mtimeMs) {
+  const cached = rolloutHeaderCache.get(filePath);
+  if (cached && cached.mtimeMs === mtimeMs) return cached.info;
+  let fd;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(ROLLOUT_HEADER_BYTES);
+    const bytesRead = fs.readSync(fd, buf, 0, ROLLOUT_HEADER_BYTES, 0);
+    const text = buf.subarray(0, bytesRead).toString('utf8');
+    let sessionId = CODEX_SESSION_ID_RE.exec(path.basename(filePath))?.[1] ?? null;
+    let cwd = null;
+    let cliVersion = null;
+    for (const line of text.split('\n')) {
+      if (!line.trim()) continue;
+      let entry;
+      try {
+        entry = JSON.parse(line);
+      } catch {
+        // session_meta often embeds long base_instructions exceeding the header slice; extract fields before it.
+        if (line.includes('"session_meta"') || line.includes('"turn_context"')) {
+          sessionId ??= extractJsonStringField(line, 'session_id') ?? extractJsonStringField(line, 'id');
+          cwd ??= extractJsonStringField(line, 'cwd');
+          cliVersion ??= extractJsonStringField(line, 'cli_version');
+          if (cwd) break;
+        }
+        continue;
+      }
+      const p = entry?.payload;
+      if (entry?.type === 'session_meta' && p && typeof p === 'object') {
+        if (typeof (p.session_id ?? p.id) === 'string') sessionId = p.session_id ?? p.id;
+        if (typeof p.cwd === 'string') cwd = p.cwd;
+        if (typeof p.cli_version === 'string') cliVersion = p.cli_version;
+        if (cwd) break;
+      } else if (entry?.type === 'turn_context' && typeof p?.cwd === 'string') {
+        cwd = p.cwd;
+        break;
+      }
+    }
+    const info = { sessionId, cwd: normalizeDir(cwd), rawCwd: cwd, cliVersion };
+    if (rolloutHeaderCache.size > 256) rolloutHeaderCache.clear();
+    rolloutHeaderCache.set(filePath, { mtimeMs, info });
+    return info;
+  } catch {
+    return { sessionId: CODEX_SESSION_ID_RE.exec(path.basename(filePath))?.[1] ?? null, cwd: null, rawCwd: null, cliVersion: null };
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+function listRecentCodexRollouts(sessionsDir, maxFiles = 120) {
+  const results = [];
+  let years;
+  try {
+    years = fs.readdirSync(sessionsDir).filter((d) => /^\d{4}$/.test(d)).sort().reverse();
+  } catch {
+    return results;
+  }
+  for (const year of years) {
+    const yearDir = path.join(sessionsDir, year);
+    let months;
+    try { months = fs.readdirSync(yearDir).filter((d) => /^\d{2}$/.test(d)).sort().reverse(); } catch { continue; }
+    for (const month of months) {
+      const monthDir = path.join(yearDir, month);
+      let days;
+      try { days = fs.readdirSync(monthDir).filter((d) => /^\d{2}$/.test(d)).sort().reverse(); } catch { continue; }
+      for (const day of days) {
+        const dayDir = path.join(monthDir, day);
+        let names;
+        try { names = fs.readdirSync(dayDir); } catch { continue; }
+        for (const name of names) {
+          if (!name.startsWith('rollout-') || !name.endsWith('.jsonl')) continue;
+          const filePath = path.join(dayDir, name);
+          try {
+            const stat = fs.statSync(filePath);
+            if (stat.isFile()) results.push({ filePath, mtimeMs: stat.mtimeMs, birthtimeMs: stat.birthtimeMs || stat.ctimeMs });
+          } catch { /* vanished */ }
+        }
+        if (results.length >= maxFiles) break;
+      }
+      if (results.length >= maxFiles) break;
+    }
+    if (results.length >= maxFiles) break;
+  }
+  results.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return results;
+}
+
+function isPidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function readActiveClaims(claimDir, selfOwnerId) {
+  const claimedByOthers = new Set();
+  if (!claimDir) return claimedByOthers;
+  let names;
+  try { names = fs.readdirSync(claimDir); } catch { return claimedByOthers; }
+  const staleCutoff = Date.now() - 24 * 3600 * 1000;
+  for (const name of names) {
+    if (!name.endsWith('.claim.json')) continue;
+    const file = path.join(claimDir, name);
+    const data = readJsonObject(file, 4096);
+    if (!data || typeof data.sessionId !== 'string' || !isPidAlive(data.pid) || (typeof data.updatedAt === 'number' && data.updatedAt < staleCutoff)) {
+      try { fs.rmSync(file, { force: true }); } catch { /* ignore */ }
+      continue;
+    }
+    if (data.ownerId !== selfOwnerId) {
+      claimedByOthers.add(data.sessionId);
+    }
+  }
+  return claimedByOthers;
+}
+
+export function writeCodexClaim(claimDir, { sessionId, ownerId, pid = process.pid }) {
+  if (!claimDir || !sessionId || !ownerId) return;
+  const safeId = sessionId.replace(/[^A-Za-z0-9_.-]/g, '_');
+  try {
+    fs.mkdirSync(claimDir, { recursive: true, mode: 0o700 });
+    const file = path.join(claimDir, `${safeId}.claim.json`);
+    const tmp = `${file}.${pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ sessionId, ownerId, pid, updatedAt: Date.now() }), { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } catch { /* best effort */ }
+}
+
+export function releaseCodexClaim(claimDir, ownerId) {
+  if (!claimDir || !ownerId) return;
+  let names;
+  try { names = fs.readdirSync(claimDir); } catch { return; }
+  for (const name of names) {
+    if (!name.endsWith('.claim.json')) continue;
+    const file = path.join(claimDir, name);
+    const data = readJsonObject(file, 4096);
+    if (data?.ownerId === ownerId) {
+      try { fs.rmSync(file, { force: true }); } catch { /* ignore */ }
+    }
+  }
+}
+
+export function readCodexDefaults(configTomlPath) {
+  let text;
+  try { text = fs.readFileSync(configTomlPath, 'utf8'); } catch { return { model: null, effort: null }; }
+  let model = null;
+  let effort = null;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.replace(/#.*$/, '').trim();
+    if (!line) continue;
+    if (line.startsWith('[')) break; // top-level keys only
+    const m = /^([A-Za-z0-9_]+)\s*=\s*"([^"]+)"/.exec(line);
+    if (!m) continue;
+    if (m[1] === 'model') model = m[2];
+    if (m[1] === 'model_reasoning_effort') effort = m[2];
+  }
+  return { model, effort };
+}
+
+export function readCodexSessionName(codexDir, sessionId) {
+  if (!codexDir || !sessionId) return null;
+  const indexPath = path.join(codexDir, 'session_index.jsonl');
+  let text;
+  try { text = fs.readFileSync(indexPath, 'utf8'); } catch { return null; }
+  const lines = text.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const raw = lines[i].trim();
+    if (!raw || !raw.includes(sessionId)) continue;
+    try {
+      const entry = JSON.parse(raw);
+      if (entry?.id === sessionId && typeof entry.thread_name === 'string' && entry.thread_name.trim()) {
+        return entry.thread_name.trim();
+      }
+    } catch { /* skip */ }
+  }
+  return null;
+}
+
+/**
+ * Discovers the best-matching Codex rollout JSONL for a cwd/session, supporting multi-window
+ * isolation via `startedAtMs` + `claimDir` + `ownerId`.
+ */
+export function discoverCodexSession({
+  codexDir,
+  cwd = process.cwd(),
+  sessionId = null,
+  rolloutPath = null,
+  startedAtMs = null,
+  lockedSessionId = null,
+  claimDir = null,
+  ownerId = null,
+}) {
+  const targetCwd = normalizeDir(cwd);
+  if (rolloutPath && fs.existsSync(rolloutPath)) {
+    const stat = fs.statSync(rolloutPath);
+    const header = readRolloutHeader(rolloutPath, stat.mtimeMs);
+    return { rolloutPath: path.resolve(rolloutPath), sessionId: header.sessionId ?? sessionId, cwd: header.rawCwd ?? cwd, waiting: false };
+  }
+
+  const sessionsDir = path.join(codexDir, 'sessions');
+  const rollouts = listRecentCodexRollouts(sessionsDir);
+  const pinnedId = sessionId || lockedSessionId;
+  if (pinnedId) {
+    const exact = rollouts.find((r) => r.filePath.endsWith(`-${pinnedId}.jsonl`) || path.basename(r.filePath).includes(pinnedId));
+    if (exact) {
+      const header = readRolloutHeader(exact.filePath, exact.mtimeMs);
+      if (claimDir && ownerId) writeCodexClaim(claimDir, { sessionId: header.sessionId ?? pinnedId, ownerId });
+      return { rolloutPath: exact.filePath, sessionId: header.sessionId ?? pinnedId, cwd: header.rawCwd ?? cwd, waiting: false };
+    }
+    return { rolloutPath: null, sessionId: pinnedId, cwd, waiting: true };
+  }
+
+  const claimedByOthers = readActiveClaims(claimDir, ownerId);
+  const hasStartWindow = typeof startedAtMs === 'number' && Number.isFinite(startedAtMs) && startedAtMs > 0;
+  let fallbackSubdir = null;
+
+  for (const item of rollouts) {
+    if (hasStartWindow && item.mtimeMs < startedAtMs - 2000) {
+      // Rollouts are sorted by mtime desc; once older than this window's launch, stop scanning.
+      break;
+    }
+    const header = readRolloutHeader(item.filePath, item.mtimeMs);
+    if (header.sessionId && claimedByOthers.has(header.sessionId)) continue;
+    if (targetCwd && header.cwd === targetCwd) {
+      if (claimDir && ownerId && header.sessionId) writeCodexClaim(claimDir, { sessionId: header.sessionId, ownerId });
+      return { rolloutPath: item.filePath, sessionId: header.sessionId, cwd: header.rawCwd ?? cwd, waiting: false };
+    }
+    if (!fallbackSubdir && targetCwd && header.cwd && (isSameOrSubdir(targetCwd, header.cwd) || isSameOrSubdir(header.cwd, targetCwd))) {
+      fallbackSubdir = { rolloutPath: item.filePath, sessionId: header.sessionId, cwd: header.rawCwd ?? cwd, waiting: false };
+    }
+  }
+
+  if (fallbackSubdir) {
+    if (claimDir && ownerId && fallbackSubdir.sessionId) writeCodexClaim(claimDir, { sessionId: fallbackSubdir.sessionId, ownerId });
+    return fallbackSubdir;
+  }
+
+  return { rolloutPath: null, sessionId: null, cwd, waiting: hasStartWindow };
+}
+
+/** Builds the synthetic StdinData object fed into runCage() for a Codex CLI render. */
+export function buildCodexStdin({ codexDir, cwd = process.cwd(), session }) {
+  const defaults = readCodexDefaults(path.join(codexDir, 'config.toml'));
+  const sessionName = session?.sessionId ? readCodexSessionName(codexDir, session.sessionId) : null;
+  const effectiveCwd = session?.cwd || cwd;
+  const defaultModel = defaults.model || 'Codex';
+  return {
+    product: 'codex',
+    cwd: effectiveCwd,
+    workspace: { current_dir: effectiveCwd, project_dir: effectiveCwd },
+    ...(session?.sessionId ? { session_id: session.sessionId } : {}),
+    ...(sessionName ? { session_name: sessionName } : {}),
+    ...(session?.rolloutPath ? { transcript_path: session.rolloutPath } : {}),
+    model: { id: defaultModel, display_name: defaultModel, ...(defaults.effort ? { effort: defaults.effort } : {}) },
+    ...(defaults.effort ? { effort: { level: defaults.effort } } : {}),
+    ...(session?.waiting ? { output_style: { name: 'ready' } } : {}),
+  };
 }
 
 // ---- Windows git worker: node collector.mjs --git-worker <absolute git path> <cwd> <git args...>

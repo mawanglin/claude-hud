@@ -81,9 +81,61 @@ function countRules(dir: string, state = { visited: new Set<string>(), entries: 
   return count;
 }
 
+function countTomlMcpServers(filePath: string | null): Set<string> {
+  const servers = new Set<string>();
+  if (!filePath) return servers;
+  let text: string;
+  try {
+    text = fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return servers;
+  }
+  const section = /^\s*\[\s*mcp_servers\.([^\s\]]+)\s*\]/;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const match = section.exec(rawLine);
+    if (!match) continue;
+    const rawName = match[1].replace(/^["']|["']$/g, '').split('.')[0];
+    if (rawName) servers.add(rawName);
+  }
+  return servers;
+}
+
+function countMcpDirs(dir: string | null): number {
+  if (!dir) return 0;
+  try {
+    return fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.name.startsWith('.')).length;
+  } catch {
+    return 0;
+  }
+}
+
 /** Counts what the user and project configure. Each file comes from `paths`, so a missing one counts 0. */
-export function countConfigs(paths: Pick<Paths, 'user' | 'project' | 'claudeJson'>): ConfigCounts {
+export function countConfigs(paths: Pick<Paths, 'host' | 'user' | 'project' | 'claudeJson' | 'agy' | 'codex'>): ConfigCounts {
   const exists = (file: string | null): boolean => file !== null && fs.existsSync(file);
+
+  if (paths.host === 'codex' && paths.codex) {
+    const c = paths.codex;
+    const claudeMdCount = [c.agentsMd, c.projectAgentsMd, c.projectAgentsOverrideMd].filter(exists).length;
+    const rulesCount = countRules(c.rules) + (c.projectRules ? countRules(c.projectRules) : 0);
+    const userMcp = countTomlMcpServers(c.configToml);
+    const projectMcp = countTomlMcpServers(c.projectConfigToml);
+    const hooksJson = readJson(c.hooksJson);
+    const hooksCount = keysOf(hooksJson?.hooks ?? hooksJson).length;
+    return { claudeMdCount, rulesCount, mcpCount: userMcp.size + projectMcp.size, hooksCount };
+  }
+
+  if (paths.host === 'agy' && paths.agy) {
+    const a = paths.agy;
+    const settings = readJson(a.settings);
+    const claudeMdCount = [a.projectGeminiMd, a.projectAgentsMd].filter(exists).length;
+    const rulesCount = countRules(a.rules)
+      + (a.projectRules ? countRules(a.projectRules) : 0)
+      + (a.projectGeminiRules ? countRules(a.projectGeminiRules) : 0);
+    const mcpCount = countMcpDirs(a.mcpDir) + keysOf(settings?.mcpServers).length;
+    const hooksCount = keysOf(settings?.hooks).length;
+    return { claudeMdCount, rulesCount, mcpCount, hooksCount };
+  }
+
   const { user, project } = paths;
 
   const userSettings = readJson(user.settings);

@@ -36,6 +36,32 @@ Then run `/reload-plugins` and `/hud` inside a session.
 
 **Updates:** Claude Code doesn't auto-update third-party plugins by default. To turn it on, run `/plugin`, open **Marketplaces**, select **claude-hud**, and choose **Enable auto-update**. Or update by hand with `claude plugin marketplace update claude-hud` and `claude plugin update claude-hud@claude-hud`, then `/reload-plugins`. You don't need to set it up again.
 
+## Multi-CLI Support (Antigravity CLI & Codex CLI)
+
+In addition to Claude Code, this branch supports **Antigravity CLI (`agy`)** and **OpenAI Codex CLI (`codex`)**, sharing `~/.claude/plugins/claude-hud/config.json` by default unless overridden per host.
+
+### Antigravity CLI (`agy`) — Native Status Line
+
+```bash
+node hud.mjs install --host agy
+# Or stack below AGY's built-in status line:
+node hud.mjs install --host agy --stack-with-default
+```
+
+### Codex CLI (`codex`) — Render / Watch & tmux Launcher
+
+```bash
+# 1. One-shot render for the latest Codex session in the current directory
+node hud.mjs render --host codex --cwd "$PWD"
+
+# 2. Launch Codex in tmux with an auto-sized bottom HUD pane (non-focus-stealing, multi-window isolated, auto-cleaned on exit)
+node scripts/codex-tmux.mjs [codex args...]
+
+# 3. Install the `codex-hud-mux` helper command into ~/.local/bin (does not overwrite an existing `codex` shim)
+node hud.mjs install --host codex
+codex-hud-mux
+```
+
 ## What You See
 
 The default is two lines:

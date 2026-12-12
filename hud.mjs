@@ -5,7 +5,7 @@
 // Every launcher, the one `hud install` copies today included, reaches main() through the stubs
 // dist/index.js (Node) and src/index.ts (Bun).
 // Keep this file's syntax loadable by old Node and Bun, so they can print the upgrade line.
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -165,8 +165,9 @@ const isInside = (file, dir) => {
  * Resolves with logic's { lines, snapshot?, config?, failed? }, plus `outside` (the accesses outside
  * the grants) in audit mode.
  */
-export async function runCage({ stdin = null, now = Date.now(), probes = async () => ({}), env = process.env, entry = LOGIC, audit = false, command }) {
-  const paths = collector.claudePaths(env);
+export async function runCage({ stdin = null, now = Date.now(), probes = async () => ({}), env = process.env, entry = LOGIC, audit = false, command, host = null }) {
+  const effectiveHost = collector.detectHostFromInput(stdin, host);
+  const paths = effectiveHost === 'claude' ? collector.claudePaths(env) : collector.hostPaths(effectiveHost, env);
   let dataDir = null;
   try {
     dataDir = collector.prepareDataDir(paths);
@@ -177,10 +178,13 @@ export async function runCage({ stdin = null, now = Date.now(), probes = async (
   if (dataDir) named.data = dataDir;
   const stripped = collector.stripLogic(paths.strippedDir, ROOT);
   const grants = collector.readGrants(ROOT, { ...named, stripped: stripped?.dir });
+  const envWithWidth = !env.COLUMNS && typeof stdin?.terminal_width === 'number' && stdin.terminal_width > 0
+    ? { ...env, COLUMNS: String(Math.floor(stdin.terminal_width)) }
+    : env;
 
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, cageArgs({ grants, dataDir, entry, audit }), {
-      env: { ...cageEnv(env), ...(stripped ? { CLAUDE_HUD_STRIPPED: JSON.stringify({ dir: path.join(stripped.dir, path.sep), files: stripped.files }) } : {}) },
+      env: { ...cageEnv(envWithWidth), ...(stripped ? { CLAUDE_HUD_STRIPPED: JSON.stringify({ dir: path.join(stripped.dir, path.sep), files: stripped.files }) } : {}) },
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -263,12 +267,271 @@ function relayToNode(argv) {
   });
 }
 
-// The /hud skill's subcommands. All but install run as logic in the cage, like a render.
-const COMMANDS = ['doctor', 'schema', 'preview', 'set', 'report', 'install'];
+// The /hud skill's subcommands plus multi-host render/watch modes. All but install/render/watch run as logic commands in the cage.
+const COMMANDS = ['doctor', 'schema', 'preview', 'set', 'report', 'install', 'render', 'watch'];
 // The skill reads doctor's and report's answers as facts without asking (doctor before the model reads a
 // word), so hud.mjs writes those answers as JSON itself. Whatever logic says stays inside JSON strings,
 // one line each, and can't pass for the skill's own text. Prose comes out as an array of its lines.
 const FACTS = ['doctor', 'report'];
+
+function parseFlag(args, name) {
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === name && i + 1 < args.length) return args[i + 1];
+    if (args[i].startsWith(`${name}=`)) return args[i].slice(name.length + 1);
+  }
+  return null;
+}
+
+function hasFlag(args, name) {
+  return args.includes(name);
+}
+
+function tmuxExec(args) {
+  return new Promise((resolve) => {
+    execFile('tmux', args, { encoding: 'utf8', timeout: 1500, windowsHide: true }, (error, stdout) => {
+      resolve(error ? null : stdout);
+    });
+  });
+}
+
+async function isTmuxPaneAlive(paneId) {
+  if (!paneId) return true;
+  const out = await tmuxExec(['list-panes', '-a', '-F', '#{pane_id}']);
+  if (out === null) return false;
+  return out.split(/\r?\n/).some((line) => line.trim() === paneId);
+}
+
+async function renderHostOnce({ host, cwd, sessionId, rolloutPath, startedAtMs, lockedSessionId, claimDir, ownerId, width, env }) {
+  const paths = collector.hostPaths(host, env);
+  const now = Date.now();
+  let stdin = null;
+  let session = null;
+
+  if (host === 'codex') {
+    session = collector.discoverCodexSession({
+      codexDir: paths.configDir,
+      cwd,
+      sessionId,
+      rolloutPath,
+      startedAtMs,
+      lockedSessionId,
+      claimDir,
+      ownerId,
+    });
+    stdin = collector.buildCodexStdin({ codexDir: paths.configDir, cwd, session });
+  } else {
+    stdin = await readStdin();
+    if (!stdin) {
+      const facts = collector.commandFacts({ root: ROOT, paths, env });
+      stdin = facts.heartbeat?.stdin ?? null;
+    }
+  }
+
+  const setting = collector.userSettings(paths);
+  const usage = collector.usagePaths(paths, env, setting);
+  const renderEnv = width && width > 0 ? { ...env, COLUMNS: String(width) } : env;
+  const probes = collector.createProbes({
+    cwd: stdin?.cwd ?? cwd,
+    argv: [],
+    env: renderEnv,
+    usage,
+    early: collector.probesToStart(setting),
+  });
+  const output = await runCage({ stdin, now, probes, env: renderEnv, host });
+  if (output.snapshot) collector.writeUsageSnapshot(usage.write, output.snapshot);
+  if (stdin) collector.writeHeartbeat(paths, { outcome: output.failed ? output.lines[0] ?? 'failed' : 'ok', stdin, now, env: renderEnv });
+  return { output, stdin, session, paths };
+}
+
+async function runRenderSubcommand(args, { env }) {
+  const host = parseFlag(args, '--host') ?? 'codex';
+  if (!['claude', 'agy', 'codex'].includes(host)) {
+    process.exitCode = 1;
+    return print([`claude-hud render: unknown --host ${host} (expected claude, agy, or codex)`]);
+  }
+  const cwd = path.resolve(parseFlag(args, '--cwd') ?? process.cwd());
+  const sessionId = parseFlag(args, '--session');
+  const rolloutPath = parseFlag(args, '--rollout');
+  const startedRaw = parseFlag(args, '--started-at');
+  const startedAtMs = startedRaw ? Number(startedRaw) : null;
+  const widthRaw = parseFlag(args, '--width');
+  const width = widthRaw ? Number.parseInt(widthRaw, 10) : (process.stdout.columns || null);
+
+  const { output, stdin } = await renderHostOnce({
+    host,
+    cwd,
+    sessionId,
+    rolloutPath,
+    startedAtMs,
+    lockedSessionId: null,
+    claimDir: null,
+    ownerId: null,
+    width,
+    env,
+  });
+  if (output.failed) process.exitCode = 1;
+  print(output.lines, stdin);
+}
+
+async function runWatchSubcommand(args, { env }) {
+  const host = parseFlag(args, '--host') ?? 'codex';
+  if (host !== 'codex') {
+    process.exitCode = 1;
+    return print([`claude-hud watch: currently supports --host codex (got ${host})`]);
+  }
+  const cwd = path.resolve(parseFlag(args, '--cwd') ?? process.cwd());
+  const explicitSession = parseFlag(args, '--session');
+  const explicitRollout = parseFlag(args, '--rollout');
+  const startedRaw = parseFlag(args, '--started-at');
+  const startedAtMs = startedRaw ? Number(startedRaw) : null;
+  const intervalRaw = Number.parseInt(parseFlag(args, '--interval') ?? '800', 10);
+  const intervalMs = Number.isFinite(intervalRaw) && intervalRaw >= 200 ? intervalRaw : 800;
+  const parentPane = parseFlag(args, '--parent-pane');
+  const autoHeight = hasFlag(args, '--auto-height');
+  const maxHeightRaw = Number.parseInt(parseFlag(args, '--max-height') ?? '6', 10);
+  const maxHeight = Number.isFinite(maxHeightRaw) && maxHeightRaw >= 2 ? maxHeightRaw : 6;
+  const ownerId = parseFlag(args, '--owner-id') ?? `watch-${process.pid}`;
+  const paths = collector.hostPaths('codex', env);
+  const claimDir = path.join(paths.dataDir, 'codex-claims');
+
+  let lockedSessionId = explicitSession;
+  let watchedRollout = null;
+  let watcher = null;
+  let lastFrame = '';
+  let lastPaneHeight = 0;
+  let running = true;
+  let rendering = false;
+  let pendingRender = false;
+  let debounceTimer = null;
+  let pollTimer = null;
+  const isTty = Boolean(process.stdout.isTTY);
+  const ownPane = env.TMUX_PANE ?? null;
+
+  const cleanup = () => {
+    if (!running) return;
+    running = false;
+    clearTimeout(debounceTimer);
+    clearInterval(pollTimer);
+    if (watcher) {
+      try { watcher.close(); } catch { /* ignore */ }
+      watcher = null;
+    }
+    collector.releaseCodexClaim(claimDir, ownerId);
+    if (isTty) process.stdout.write('\x1b[?25h');
+  };
+
+  const updateWatcher = (rolloutPath) => {
+    if (rolloutPath === watchedRollout) return;
+    if (watcher) {
+      try { watcher.close(); } catch { /* ignore */ }
+      watcher = null;
+    }
+    watchedRollout = rolloutPath;
+    if (!rolloutPath) return;
+    try {
+      watcher = fs.watch(rolloutPath, { persistent: false }, () => scheduleRender(120));
+      watcher.on('error', () => {
+        try { watcher?.close(); } catch { /* ignore */ }
+        watcher = null;
+        watchedRollout = null;
+      });
+    } catch { /* polling fallback handles it */ }
+  };
+
+  const drawFrame = async (lines, stdin) => {
+    const filter = terminalFilter(stdin);
+    const safeLines = lines.map((line) => filter(line));
+    const width = process.stdout.columns || Number.parseInt(env.COLUMNS ?? '', 10) || 80;
+    const frameKey = `${width}\0${safeLines.join('\n')}`;
+    if (frameKey !== lastFrame) {
+      lastFrame = frameKey;
+      if (isTty) {
+        const body = safeLines.map((line) => `${line}\x1b[K`).join('\r\n');
+        process.stdout.write(`\x1b[H${body}\x1b[J`);
+      } else {
+        process.stdout.write(`${safeLines.join('\n')}\n`);
+      }
+    }
+    if (autoHeight && env.TMUX && ownPane && safeLines.length > 0) {
+      const desired = Math.max(2, Math.min(maxHeight, safeLines.length));
+      if (desired !== lastPaneHeight) {
+        lastPaneHeight = desired;
+        await tmuxExec(['resize-pane', '-t', ownPane, '-y', String(desired)]);
+      }
+    }
+  };
+
+  const tick = async () => {
+    if (!running) return;
+    if (rendering) {
+      pendingRender = true;
+      return;
+    }
+    rendering = true;
+    try {
+      if (parentPane && env.TMUX && !(await isTmuxPaneAlive(parentPane))) {
+        cleanup();
+        process.exit(0);
+      }
+      const width = process.stdout.columns || Number.parseInt(env.COLUMNS ?? '', 10) || null;
+      const { output, stdin, session } = await renderHostOnce({
+        host: 'codex',
+        cwd,
+        sessionId: explicitSession,
+        rolloutPath: explicitRollout,
+        startedAtMs,
+        lockedSessionId,
+        claimDir,
+        ownerId,
+        width,
+        env,
+      });
+      if (session?.sessionId && !lockedSessionId) {
+        lockedSessionId = session.sessionId;
+      }
+      updateWatcher(session?.rolloutPath ?? null);
+      if (running) await drawFrame(output.lines, stdin);
+    } catch (error) {
+      if (running) {
+        const msg = `[claude-hud] Error: ${error instanceof Error ? error.message : 'Unknown error'}`;
+        await drawFrame([msg], null);
+      }
+    } finally {
+      rendering = false;
+      if (running && pendingRender) {
+        pendingRender = false;
+        scheduleRender(50);
+      }
+    }
+  };
+
+  const scheduleRender = (delayMs = 0) => {
+    if (!running) return;
+    clearTimeout(debounceTimer);
+    debounceTimer = setTimeout(() => { void tick(); }, delayMs);
+  };
+
+  if (isTty) process.stdout.write('\x1b[?25l\x1b[2J\x1b[H');
+  const onExitSignal = () => {
+    cleanup();
+    process.exit(0);
+  };
+  process.on('SIGINT', onExitSignal);
+  process.on('SIGTERM', onExitSignal);
+  process.on('SIGHUP', onExitSignal);
+  process.on('SIGWINCH', () => {
+    lastFrame = '';
+    scheduleRender(30);
+  });
+
+  await tick();
+  await new Promise((resolve) => {
+    pollTimer = setInterval(() => {
+      if (!running) return resolve();
+      void tick();
+    }, intervalMs);
+  });
+}
 
 export function asJson(lines) {
   let value;
@@ -281,7 +544,11 @@ export function asJson(lines) {
 }
 
 async function runCommand(name, args, { paths, env }) {
-  const facts = collector.commandFacts({ root: ROOT, paths, env });
+  if (name === 'render') return runRenderSubcommand(args, { env });
+  if (name === 'watch') return runWatchSubcommand(args, { env });
+  const hostFlag = parseFlag(args, '--host');
+  const effectivePaths = hostFlag ? collector.hostPaths(hostFlag, env) : paths;
+  const facts = collector.commandFacts({ root: ROOT, paths: effectivePaths, env });
   const printJson = (value) => process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
   if (!facts.runtime.supported) {
     // Old Node can't run the cage, but doctor can still say what to upgrade to.
@@ -297,17 +564,17 @@ async function runCommand(name, args, { paths, env }) {
     return print([upgradeLine(process.version)]);
   }
   try {
-    if (name === 'install') return printJson((await import('./install.mjs')).install({ configDir: paths.configDir, argv: args, env }));
+    if (name === 'install') return printJson((await import('./install.mjs')).install({ configDir: effectivePaths.configDir, argv: args, env, host: hostFlag ?? 'claude' }));
     if (name === 'set' && args[0] === '--undo') {
-      collector.undoConfig(paths);
+      collector.undoConfig(effectivePaths);
       return print(['Restored config.json from before the last `hud set`.']);
     }
     // The last render's input, saved by hud.mjs from Claude Code, so preview and report can replay it.
     const stdin = facts.heartbeat?.stdin ?? null;
-    const probes = collector.createProbes({ cwd: stdin?.cwd, argv: [], env, usage: collector.usagePaths(paths, env) });
-    const output = await runCage({ stdin, env, probes, command: { name, args, facts } });
+    const probes = collector.createProbes({ cwd: stdin?.cwd, argv: [], env, usage: collector.usagePaths(effectivePaths, env) });
+    const output = await runCage({ stdin, env, probes, command: { name, args, facts }, host: hostFlag });
     // Only `set`, which Claude Code asks the user about, may change config; the rest are pre-approved.
-    if (name === 'set' && output.config) collector.writeConfig(paths, output.config);
+    if (name === 'set' && output.config) collector.writeConfig(effectivePaths, output.config);
     if (output.failed) process.exitCode = 1;
     print(FACTS.includes(name) ? asJson(output.lines) : output.lines, stdin);
   } catch (error) {
@@ -329,20 +596,24 @@ export async function main({ argv = process.argv, env = process.env } = {}) {
 
   const now = Date.now();
   let stdin = null;
+  let activePaths = paths;
   try {
     stdin = await readStdin();
-    const setting = collector.userSettings(paths);
-    const usage = collector.usagePaths(paths, env, setting);
-    const probes = collector.createProbes({ cwd: stdin?.cwd, argv, env, usage, early: collector.probesToStart(setting) });
-    const output = await runCage({ stdin, now, probes, env });
+    const explicitHost = parseFlag(argv.slice(2), '--host');
+    const host = collector.detectHostFromInput(stdin, explicitHost);
+    activePaths = host === 'claude' ? paths : collector.hostPaths(host, env);
+    const setting = collector.userSettings(activePaths);
+    const usage = collector.usagePaths(activePaths, env, setting);
+    const probes = collector.createProbes({ cwd: stdin?.cwd ?? stdin?.workspace?.current_dir, argv, env, usage, early: collector.probesToStart(setting) });
+    const output = await runCage({ stdin, now, probes, env, host });
     if (output.snapshot) collector.writeUsageSnapshot(usage.write, output.snapshot);
     print(output.lines, stdin);
     // Without input this is a person running the command by hand; keep Claude Code's last render.
-    if (stdin) collector.writeHeartbeat(paths, { outcome: output.failed ? output.lines[0] ?? 'failed' : 'ok', stdin, now, env });
+    if (stdin) collector.writeHeartbeat(activePaths, { outcome: output.failed ? output.lines[0] ?? 'failed' : 'ok', stdin, now, env });
   } catch (error) {
     const message = `[claude-hud] Error: ${error instanceof Error ? error.message : 'Unknown error'}`;
     print([`${message}. Type /hud to fix it.`]);
-    collector.writeHeartbeat(paths, { outcome: message, stdin, now, env });
+    collector.writeHeartbeat(activePaths, { outcome: message, stdin, now, env });
   }
 }
 

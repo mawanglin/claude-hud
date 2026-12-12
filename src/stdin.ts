@@ -1,5 +1,6 @@
 import type { StdinData, UsageData, TranscriptData } from './types.ts';
 import type { ModelFormatMode } from './config.ts';
+import { getAgyUsageFromStdin } from './host.ts';
 import { sanitizeTranscriptModel } from './model-source.ts';
 import { displayLabel } from './utils/sanitize.ts';
 
@@ -124,19 +125,19 @@ function parseResetAt(value: unknown): Date | null {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? new Date(value * 1000) : null;
 }
 
-export function getUsageFromStdin(stdin: StdinData): UsageData | null {
+export function getUsageFromStdin(stdin: StdinData, now = Date.now()): UsageData | null {
   const limits = stdin.rate_limits;
   const fiveHour = parsePercent(limits?.five_hour?.used_percentage);
   const sevenDay = parsePercent(limits?.seven_day?.used_percentage);
-  if (fiveHour === null && sevenDay === null) {
-    return null;
+  if (fiveHour !== null || sevenDay !== null) {
+    return {
+      fiveHour,
+      sevenDay,
+      fiveHourResetAt: parseResetAt(limits?.five_hour?.resets_at),
+      sevenDayResetAt: parseResetAt(limits?.seven_day?.resets_at),
+    };
   }
-  return {
-    fiveHour,
-    sevenDay,
-    fiveHourResetAt: parseResetAt(limits?.five_hour?.resets_at),
-    sevenDayResetAt: parseResetAt(limits?.seven_day?.resets_at),
-  };
+  return getAgyUsageFromStdin(stdin, now);
 }
 
 // Free text from stdin (session names, output styles, versions) is shown in the terminal.

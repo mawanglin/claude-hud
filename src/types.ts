@@ -3,13 +3,42 @@ import type { GitRepoIdentity, GitStatus } from './git.ts';
 import type { AuthInfo } from './auth.ts';
 import type { CostTotals } from './daily-cost.ts';
 
-// The statusline payload Claude Code writes to stdin (code.claude.com/docs/en/statusline).
+export type HostKind = 'claude' | 'agy' | 'codex';
+
+export interface AgyQuotaBucket {
+  remaining_fraction?: number | null;
+  remaining_amount?: number | null;
+  reset_time?: string | null;
+  reset_in_seconds?: number | null;
+  disabled?: boolean;
+}
+
+export interface AgySubagentEntry {
+  name?: string;
+  role?: string;
+  status?: string;
+}
+
+// The statusline payload Claude Code (and compatible hosts like Antigravity CLI / Codex adapter) writes to stdin.
 export interface StdinData {
+  product?: string;
   session_id?: string;
   session_name?: string;
+  conversation_id?: string;
+  conversation_title?: string;
   version?: string;
   transcript_path?: string;
   cwd?: string;
+  terminal_width?: number;
+  plan_tier?: string;
+  email?: string;
+  agent_state?: string;
+  cycle_mode?: string;
+  artifact_count?: number;
+  task_count?: number;
+  subagents?: AgySubagentEntry[];
+  sandbox?: { enabled?: boolean } | null;
+  quota?: Record<string, AgyQuotaBucket | null> | null;
   workspace?: {
     current_dir?: string;
     project_dir?: string;
@@ -20,6 +49,7 @@ export interface StdinData {
   model?: {
     id?: string;
     display_name?: string;
+    effort?: string;
   };
   output_style?: { name?: string };
   context_window?: {
@@ -37,6 +67,9 @@ export interface StdinData {
   };
   cost?: {
     total_cost_usd?: number | null;
+    total_usd?: number | null;
+    subagent_usd?: number | null;
+    estimated?: boolean | null;
     total_duration_ms?: number | null;
     total_api_duration_ms?: number | null;
     total_lines_added?: number | null;
@@ -58,9 +91,29 @@ export interface StdinData {
   worktree?: { name?: string; path?: string; branch?: string } | null;
 }
 
-interface RateLimitWindow {
+export interface RateLimitWindow {
   used_percentage?: number | null;
   resets_at?: number | null;
+}
+
+export interface CodexTranscriptMeta {
+  sessionId?: string;
+  cwd?: string;
+  cliVersion?: string;
+  model?: string;
+  effort?: string;
+  contextWindowSize?: number;
+  contextTokens?: number;
+  totalInputTokens?: number;
+  totalOutputTokens?: number;
+  lastOutputTokens?: number;
+  planType?: string;
+  approvalPolicy?: string;
+  sandboxType?: string;
+  rateLimits?: {
+    five_hour?: RateLimitWindow | null;
+    seven_day?: RateLimitWindow | null;
+  };
 }
 
 export interface ToolEntry {
@@ -186,6 +239,8 @@ export interface TranscriptData {
   // when a proxy (e.g. cc-switch) routes to a different model. Transcript
   // parsing sanitizes terminal controls and caps the retained value at 80 chars.
   lastAssistantModel?: string;
+  // Additional session metadata extracted from Codex rollout JSONL logs.
+  codexMeta?: CodexTranscriptMeta;
 }
 
 export interface RenderContext {

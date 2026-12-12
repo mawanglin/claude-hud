@@ -3,6 +3,7 @@ import { DEFAULT_CONFIG } from '../config.ts';
 import { formatAuthSegment } from '../auth.ts';
 import { formatEffort } from '../effort.ts';
 import { formatUsd } from '../cost.ts';
+import { detectHost, hostInstructionLabel, hostVersionPrefix } from '../host.ts';
 import { formatModelName, getProviderLabel, resolveModelName } from '../stdin.ts';
 import { t } from '../i18n/index.ts';
 import { formatTokens } from '../utils/format.ts';
@@ -153,7 +154,7 @@ export function sessionNamePart(f: Frame): string | null {
 
 export function versionPart(f: Frame): string | null {
   const version = f.config?.display?.showClaudeCodeVersion ? claudeCodeVersion(f) : undefined;
-  return labeled(f, version && `CC v${version}`);
+  return labeled(f, version && `${hostVersionPrefix(detectHost(f.stdin))} v${version}`);
 }
 
 export function durationPart(f: Frame): string | null {
@@ -198,8 +199,9 @@ export function configCountParts(f: Frame, mcpSuffix = ''): string[] {
   const total = f.claudeMdCount + f.rulesCount + f.mcpCount + f.hooksCount;
   if (display?.showConfigCounts !== true || total === 0 || total < (display?.environmentThreshold ?? 0)) return [];
   const colors = f.config?.colors;
+  const instructionLabel = hostInstructionLabel(detectHost(f.stdin));
   return [
-    f.claudeMdCount > 0 ? label(`${f.claudeMdCount} CLAUDE.md`, colors) : null,
+    f.claudeMdCount > 0 ? label(`${f.claudeMdCount} ${instructionLabel}`, colors) : null,
     f.rulesCount > 0 ? label(`${f.rulesCount} ${t('label.rules')}`, colors) : null,
     f.mcpCount > 0 ? `${label(`${f.mcpCount} MCPs`, colors)}${mcpSuffix}` : null,
     f.hooksCount > 0 ? label(`${f.hooksCount} ${t('label.hooks')}`, colors) : null,

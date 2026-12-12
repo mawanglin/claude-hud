@@ -36,6 +36,38 @@ claude plugin install claude-hud@claude-hud
 
 **更新：** 默认情况下，Claude Code 不会自动更新第三方插件。要开启自动更新，运行 `/plugin`，打开 **Marketplaces**，选择 **claude-hud**，然后选择 **Enable auto-update**。也可以手动运行 `claude plugin marketplace update claude-hud` 和 `claude plugin update claude-hud@claude-hud`，然后运行 `/reload-plugins`。无需重新设置。
 
+## 多 CLI 支持（Antigravity CLI 与 Codex CLI）
+
+除 Claude Code 外，本分支还适配了 **Antigravity CLI (`agy`)** 与 **OpenAI Codex CLI (`codex`)**，默认共享 `~/.claude/plugins/claude-hud/config.json`（也可在各自配置目录下单独覆盖）。
+
+### Antigravity CLI (`agy`) — 原生状态栏
+
+AGY CLI 原生支持 `statusLine` 自定义命令，执行一次安装即可内嵌在输入框下方：
+
+```bash
+node hud.mjs install --host agy
+# 如希望保留 AGY 内置状态栏并堆叠显示，可加 --stack-with-default
+node hud.mjs install --host agy --stack-with-default
+```
+
+### Codex CLI (`codex`) — 独立渲染与 tmux 一体化启动
+
+Codex CLI 原生不支持外部多行 statusLine 命令，可通过 `render` / `watch` 子命令和内置的 `tmux` 启动器无缝挂载：
+
+```bash
+# 1. 单次渲染当前目录最近活跃的 Codex 会话
+node hud.mjs render --host codex --cwd "$PWD"
+
+# 2. 在 tmux 中一键启动 Codex + 底部自适应 HUD pane（不抢焦点、退出自动清理、支持同目录多开防串台）
+node scripts/codex-tmux.mjs [codex 参数...]
+
+# 3. 安装便捷命令 codex-hud-mux 到 ~/.local/bin（不覆盖已有 codex 命令）
+node hud.mjs install --host codex
+codex-hud-mux
+```
+
+如平时直接敲 `codex`，也可在 shell 中配置 `alias codex='codex-hud-mux'`（或传 `--replace-codex` 显式替换）。启动器会自动跳过已有 HUD shim、直达真实 `@openai/codex` 可执行文件。
+
 ## 显示效果
 
 默认显示两行：

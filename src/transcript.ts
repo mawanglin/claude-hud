@@ -3,10 +3,12 @@ import * as path from 'node:path';
 import * as readline from 'node:readline';
 import { createHash } from 'node:crypto';
 import { createDebug } from './debug.ts';
-import type { AgentEntry, SessionTokenUsage, TodoItem, ToolEntry, TranscriptData } from './types.ts';
+import type { AgentEntry, HostKind, SessionTokenUsage, TodoItem, ToolEntry, TranscriptData } from './types.ts';
 import { displayLabel, sanitizeDisplayText } from './utils/sanitize.ts';
 import { truncateString } from './utils/truncate.ts';
 import { sanitizeTranscriptModel } from './model-source.ts';
+import { AgyTranscriptParser, type AgySavedState } from './transcript-agy.ts';
+import { CodexTranscriptParser, type CodexSavedState } from './transcript-codex.ts';
 
 const debug = createDebug('transcript');
 
@@ -502,12 +504,19 @@ function maxUsage(a: SessionTokenUsage, b: SessionTokenUsage): SessionTokenUsage
 
 // A transcript only grows, and a long session's runs to hundreds of MB, so each run
 // resumes from the last one's saved parser state instead of rereading the file (#816).
+interface TranscriptParserLike {
+  line(raw: string): void;
+  save(): unknown;
+  finish(): TranscriptData;
+}
+
 interface Cursor {
   version: string;
+  host?: HostKind;
   ino: number;
   // Byte offset just past the last complete line the saved state has seen.
   offset: number;
-  state: SavedState;
+  state: SavedState | AgySavedState | CodexSavedState;
 }
 
 const CURSORS_KEPT = 32;
@@ -620,12 +629,24 @@ async function readLines(
   return { end, rest: Buffer.concat(pending).toString('utf8') };
 }
 
+function createParser(host: HostKind): TranscriptParserLike {
+  if (host === 'agy') return new AgyTranscriptParser();
+  if (host === 'codex') return new CodexTranscriptParser();
+  return new Parser();
+}
+
+function loadParser(host: HostKind, state: Cursor['state']): TranscriptParserLike {
+  if (host === 'agy') return AgyTranscriptParser.load(state as AgySavedState);
+  if (host === 'codex') return CodexTranscriptParser.load(state as CodexSavedState);
+  return Parser.load(state as SavedState);
+}
+
 /** Parses from `offset` to the end, saving the state as it goes. */
 async function parseFrom(
   file: fs.promises.FileHandle,
-  parser: Parser,
+  parser: TranscriptParserLike,
   offset: number,
-  save: (parser: Parser, offset: number) => void,
+  save: (parser: TranscriptParserLike, offset: number) => void,
 ): Promise<TranscriptData> {
   let saved = offset;
   const { end, rest } = await readLines(file, offset, (line, lineEnd) => {
@@ -642,7 +663,7 @@ async function parseFrom(
   return parser.finish();
 }
 
-export async function parseTranscript(transcriptPath: string, dataDir: string): Promise<TranscriptData> {
+export async function parseTranscript(transcriptPath: string, dataDir: string, host: HostKind = 'claude'): Promise<TranscriptData> {
   let file: fs.promises.FileHandle;
   try {
     // Checked before opening, which would block on a pipe.
@@ -654,17 +675,18 @@ export async function parseTranscript(transcriptPath: string, dataDir: string): 
   try {
     const stat = await file.stat();
     const cursorFile = cursorPath(dataDir, transcriptPath);
-    const save = (parser: Parser, offset: number): void =>
-      writeCursor(cursorFile, { version: getHudVersion(), ino: stat.ino, offset, state: parser.save() });
+    const save = (parser: TranscriptParserLike, offset: number): void =>
+      writeCursor(cursorFile, { version: getHudVersion(), host, ino: stat.ino, offset, state: parser.save() as Cursor['state'] });
     const cursor = readCursor(cursorFile);
-    if (cursor && (await resumes(file, stat, cursor))) {
+    const sameHost = (cursor?.host ?? 'claude') === host;
+    if (cursor && sameHost && (await resumes(file, stat, cursor))) {
       try {
-        return await parseFrom(file, Parser.load(cursor.state), cursor.offset, save);
+        return await parseFrom(file, loadParser(host, cursor.state), cursor.offset, save);
       } catch (err) {
         debug('Saved transcript state unusable, rereading:', err instanceof Error ? err.message : err);
       }
     }
-    return await parseFrom(file, new Parser(), 0, save);
+    return await parseFrom(file, createParser(host), 0, save);
   } catch (err) {
     debug('Transcript read failed:', err instanceof Error ? err.message : err);
     return emptyTranscript();

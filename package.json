@@ -13,13 +13,16 @@
     "src/",
     "skills/",
     "scripts/statusline.mjs",
+    "scripts/codex-tmux.mjs",
     ".claude-plugin/"
   ],
   "scripts": {
     "typecheck": "tsc -p .",
     "test": "node --import ./tests/clean-env.js --test",
     "test:update-snapshots": "UPDATE_SNAPSHOTS=1 npm test",
-    "test:stdin": "echo '{\"model\":{\"display_name\":\"Opus\"},\"context_window\":{\"current_usage\":{\"input_tokens\":45000},\"context_window_size\":200000},\"transcript_path\":\"/tmp/test.jsonl\"}' | node hud.mjs"
+    "test:stdin": "echo '{\"model\":{\"display_name\":\"Opus\"},\"context_window\":{\"current_usage\":{\"input_tokens\":45000},\"context_window_size\":200000},\"transcript_path\":\"/tmp/test.jsonl\"}' | node hud.mjs",
+    "hud:codex": "node hud.mjs render --host codex",
+    "hud:codex:watch": "node hud.mjs watch --host codex"
   },
   "keywords": [
     "claude-code",

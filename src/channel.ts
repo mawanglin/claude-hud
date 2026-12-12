@@ -1,5 +1,5 @@
 import * as fs from 'node:fs';
-import type { StdinData } from './types.ts';
+import type { HostKind, StdinData } from './types.ts';
 
 // Logic runs caged and talks to hud.mjs over raw descriptors, one JSON message per line:
 //
@@ -15,6 +15,7 @@ import type { StdinData } from './types.ts';
  * Logic works out no path of its own. A null project means stdin had no usable cwd.
  */
 export interface Paths {
+  host?: HostKind;
   /** The one directory logic may write. */
   data: string;
   config: string;
@@ -26,6 +27,25 @@ export interface Paths {
   project: {
     claudeMd: string; localMd: string; mcpJson: string; dotClaudeMd: string | null; dotLocalMd: string;
     rules: string | null; settings: string | null; localSettings: string;
+  } | null;
+  agy?: {
+    settings: string;
+    mcpDir: string;
+    rules: string;
+    projectGeminiMd: string | null;
+    projectAgentsMd: string | null;
+    projectRules: string | null;
+    projectGeminiRules: string | null;
+  } | null;
+  codex?: {
+    configToml: string;
+    hooksJson: string;
+    agentsMd: string;
+    rules: string;
+    projectConfigToml: string | null;
+    projectAgentsMd: string | null;
+    projectAgentsOverrideMd: string | null;
+    projectRules: string | null;
   } | null;
   transcript: string | null;
   subagents: string | null;
