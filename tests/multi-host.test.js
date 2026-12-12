@@ -6,6 +6,7 @@ import path from 'node:path';
 import {
   detectHost,
   deriveHostAuthInfo,
+  enrichHostStdin,
   getAgyUsageFromStdin,
   mergeCodexMeta,
   mergeHostAgents,
@@ -123,7 +124,8 @@ describe('AGY and Codex incremental transcript parsers', () => {
             { name: 'call_mcp_tool', args: { ServerName: '"claude-mem"', ToolName: '"search"' } },
           ],
         }),
-        JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', exit_code: 0, created_at: '2026-12-13T00:00:05Z' }),
+        JSON.stringify({ step_index: 2, type: 'GENERIC', status: 'DONE', content: 'OK', created_at: '2026-12-13T00:00:04Z' }),
+        JSON.stringify({ step_index: 3, type: 'GENERIC', status: 'DONE', exit_code: 0, created_at: '2026-12-13T00:00:05Z' }),
       ].join('\n') + '\n';
       fs.writeFileSync(file, part1);
 
@@ -479,6 +481,189 @@ describe('sandboxed runCage audit for AGY and Codex + installer + codex-tmux', (
       fs.writeFileSync(real, '#!/bin/sh\necho real\n', { mode: 0o755 });
       const resolved = resolveCodexBinary({ PATH: `${shimDir}${path.delimiter}${realDir}` });
       assert.equal(resolved, real);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('derives duration and cache hit ratio for AGY/Codex and preserves Codex cached token split', () => {
+    const start = new Date('2026-12-13T00:00:00Z');
+    const now = Date.parse('2026-12-13T00:15:00Z');
+    const codexStdin = mergeCodexMeta(
+      { product: 'codex', cwd: '/tmp/work' },
+      {
+        model: 'gpt-6.2-sol',
+        contextWindowSize: 400_000,
+        contextTokens: 100_000,
+        lastUncachedInputTokens: 10_000,
+        lastCachedInputTokens: 90_000,
+        lastCacheWriteTokens: 0,
+        lastOutputTokens: 1_200,
+      },
+    );
+    assert.equal(codexStdin.context_window.current_usage.input_tokens, 10_000);
+    assert.equal(codexStdin.context_window.current_usage.cache_read_input_tokens, 90_000);
+
+    const enriched = enrichHostStdin(codexStdin, {
+      tools: [],
+      skills: [],
+      mcpServers: [],
+      mcpErrors: [],
+      agents: [],
+      todos: [],
+      sessionStart: start,
+      sessionTokens: { inputTokens: 100_000, outputTokens: 5_000, cacheCreationTokens: 0, cacheReadTokens: 900_000 },
+    }, 'codex', now);
+    assert.equal(enriched.cost.total_duration_ms, 15 * 60 * 1000);
+    assert.equal(enriched.prompt_cache.hit_ratio, 0.9);
+    assert.equal(enriched.prompt_cache.caching_observed, undefined);
+  });
+
+  it('tracks AGY subagent completion via sender conversationId, step alignment, and SKILL.md activation', async () => {
+    const dir = makeTmpDir('hud-agy-subagent-');
+    try {
+      const log = path.join(dir, 'transcript.jsonl');
+      const dataDir = path.join(dir, 'data');
+      fs.mkdirSync(dataDir);
+      const lines = [
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-13T00:00:00Z',
+          model: 'gemini-4-neon-high',
+          input_tokens: 1000,
+          cache_read_tokens: 9000,
+          output_tokens: 300,
+          tool_calls: [
+            { name: 'update_steps', args: { steps: JSON.stringify([{ title: 'Step 1', status: 'in_progress' }]) } },
+            { name: 'read_file', args: { Path: '"/config/.agents/skills/hyperframes/SKILL.md"' } },
+            { name: 'invoke_subagent', args: { Role: '"Codebase Researcher"', TypeName: '"research"', Prompt: '"Inspect repo"' } },
+            { name: 'invoke_subagent', args: { Role: '"Test Runner"', TypeName: '"self"', Prompt: '"Run tests"' } },
+          ],
+        }),
+        JSON.stringify({ type: 'GENERIC', status: 'DONE', created_at: '2026-12-13T00:00:01Z', content: 'OK' }),
+        JSON.stringify({ type: 'GENERIC', status: 'DONE', created_at: '2026-12-13T00:00:02Z', content: 'Showing lines 1-50' }),
+        JSON.stringify({
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: '2026-12-13T00:00:03Z',
+          content: 'Created the following subagent: { "conversationId": "12c295ec-304e-43ee-9207-47b06143ba21" }',
+        }),
+        JSON.stringify({
+          type: 'GENERIC',
+          status: 'DONE',
+          created_at: '2026-12-13T00:00:04Z',
+          content: 'Created the following subagent: { "conversationId": "f7787237-56ef-43fe-aeb4-cb7f9169c623" }',
+        }),
+        JSON.stringify({
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          created_at: '2026-12-13T00:00:10Z',
+          content: '[Message] timestamp=2026-12-13T00:00:10Z sender=12c295ec-304e-43ee-9207-47b06143ba21 content=done',
+        }),
+      ];
+      fs.writeFileSync(log, `${lines.join('\n')}\n`);
+
+      const parsed = await parseTranscript(log, dataDir, 'agy');
+      assert.deepEqual(parsed.skills, ['hyperframes']);
+      assert.equal(parsed.tools.length, 1);
+      assert.equal(parsed.tools[0].status, 'completed');
+      assert.equal(parsed.agents.length, 2);
+      assert.equal(parsed.agents[0].agentId, '12c295ec-304e-43ee-9207-47b06143ba21');
+      assert.equal(parsed.agents[0].status, 'completed');
+      assert.equal(parsed.agents[1].agentId, 'f7787237-56ef-43fe-aeb4-cb7f9169c623');
+      assert.equal(parsed.agents[1].status, 'running');
+
+      // Incremental append: kill remaining subagent via manage_subagents
+      fs.appendFileSync(log, `${JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-13T00:00:20Z',
+        tool_calls: [{ name: 'manage_subagents', args: { Action: '"kill"', ConversationIds: '["f7787237-56ef-43fe-aeb4-cb7f9169c623"]' } }],
+      })}\n`);
+      const updated = await parseTranscript(log, dataDir, 'agy');
+      assert.equal(updated.agents[1].status, 'completed');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('tracks Codex subagents (spawn_agent, SubAgentActivity, world_state, close_agent), skills, and duration', async () => {
+    const dir = makeTmpDir('hud-codex-subagent-');
+    try {
+      const log = path.join(dir, 'rollout.jsonl');
+      const dataDir = path.join(dir, 'data');
+      fs.mkdirSync(dataDir);
+      const lines = [
+        JSON.stringify({ timestamp: '2026-12-13T00:00:00Z', type: 'session_meta', payload: { id: 'sess-1', cwd: dir, cli_version: '0.120.0' } }),
+        JSON.stringify({
+          timestamp: '2026-12-13T00:00:05Z',
+          type: 'response_item',
+          payload: {
+            type: 'function_call',
+            call_id: 'call_read',
+            name: 'exec',
+            arguments: JSON.stringify({ cmd: 'cat /config/.agents/skills/openfilm/SKILL.md' }),
+          },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-13T00:00:06Z',
+          type: 'response_item',
+          payload: { type: 'function_call_output', call_id: 'call_read', output: 'ok' },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-13T00:00:10Z',
+          type: 'response_item',
+          payload: {
+            type: 'function_call',
+            call_id: 'call_spawn_1',
+            name: 'spawn_agent',
+            arguments: JSON.stringify({ task_name: 'build', description: 'Build package' }),
+          },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-13T00:00:11Z',
+          type: 'event_msg',
+          payload: {
+            type: 'item_completed',
+            item: {
+              type: 'SubAgentActivity',
+              model: 'gpt-6.2-sol',
+              reasoning_effort: 'medium',
+              id: 'call_spawn_1',
+              kind: 'started',
+              agent_thread_id: 'thread-build-1',
+              agent_path: '/root/build',
+            },
+          },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-13T00:00:12Z',
+          type: 'response_item',
+          payload: { type: 'function_call_output', call_id: 'call_spawn_1', output: '{"task_name":"/root/build"}' },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-13T00:00:13Z',
+          type: 'world_state',
+          payload: { full: false, state: { environments: { subagents: '<agent name="/root/build" />' } } },
+        }),
+      ];
+      fs.writeFileSync(log, `${lines.join('\n')}\n`);
+
+      const running = await parseTranscript(log, dataDir, 'codex');
+      assert.deepEqual(running.skills, ['openfilm']);
+      assert.equal(running.agents.length, 1);
+      assert.equal(running.agents[0].type, 'build');
+      assert.equal(running.agents[0].model, 'gpt-6.2-sol');
+      assert.equal(running.agents[0].effort, 'medium');
+      assert.equal(running.agents[0].status, 'running');
+
+      // Incremental append: subagent disappears from world_state snapshot -> completed
+      fs.appendFileSync(log, `${JSON.stringify({
+        timestamp: '2026-12-13T00:00:30Z',
+        type: 'world_state',
+        payload: { full: false, state: { environments: { subagents: '' } } },
+      })}\n`);
+      const done = await parseTranscript(log, dataDir, 'codex');
+      assert.equal(done.agents[0].status, 'completed');
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

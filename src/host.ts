@@ -163,6 +163,12 @@ export function mergeCodexMeta(stdin: StdinData, meta: CodexTranscriptMeta | und
   const contextTokens = meta.contextTokens ?? 0;
   const usedPercent = size > 0 && contextTokens > 0 ? clampPercent((contextTokens / size) * 100) : null;
 
+  const cachedInput = meta.lastCachedInputTokens ?? 0;
+  const cacheWrite = meta.lastCacheWriteTokens ?? 0;
+  const uncachedInput = meta.lastUncachedInputTokens !== undefined
+    ? meta.lastUncachedInputTokens
+    : Math.max(0, contextTokens - cachedInput - cacheWrite);
+
   return {
     ...stdin,
     product: 'codex',
@@ -181,15 +187,52 @@ export function mergeCodexMeta(stdin: StdinData, meta: CodexTranscriptMeta | und
       remaining_percentage: usedPercent !== null ? Math.max(0, 100 - usedPercent) : null,
       current_usage: contextTokens > 0
         ? {
-            input_tokens: contextTokens,
+            input_tokens: uncachedInput,
             output_tokens: meta.lastOutputTokens ?? 0,
-            cache_creation_input_tokens: 0,
-            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: cacheWrite,
+            cache_read_input_tokens: cachedInput,
           }
         : (stdin.context_window?.current_usage ?? null),
     },
     ...(meta.rateLimits ? { rate_limits: { ...(stdin.rate_limits ?? {}), ...meta.rateLimits } } : {}),
   };
+}
+
+/**
+ * Fills derived session duration and prompt-cache hit ratio for AGY / Codex hosts from transcript
+ * telemetry when the host payload does not report them natively.
+ */
+export function enrichHostStdin(stdin: StdinData, transcript: TranscriptData, host: HostKind, now: number): StdinData {
+  if (host === 'claude') return stdin;
+
+  let next = stdin;
+
+  if (typeof next.cost?.total_duration_ms !== 'number' && transcript.sessionStart) {
+    const durationMs = Math.max(0, now - transcript.sessionStart.getTime());
+    next = {
+      ...next,
+      cost: {
+        ...(next.cost ?? {}),
+        total_duration_ms: durationMs,
+      },
+    };
+  }
+
+  if (typeof next.prompt_cache?.hit_ratio !== 'number' && transcript.sessionTokens) {
+    const { inputTokens, cacheCreationTokens, cacheReadTokens } = transcript.sessionTokens;
+    const totalInput = inputTokens + cacheCreationTokens + cacheReadTokens;
+    if (totalInput > 0 && cacheReadTokens > 0) {
+      next = {
+        ...next,
+        prompt_cache: {
+          ...(next.prompt_cache ?? {}),
+          hit_ratio: Math.min(1, Math.max(0, cacheReadTokens / totalInput)),
+        },
+      };
+    }
+  }
+
+  return next;
 }
 
 function formatPlanLabel(prefix: string, plan: string): string {

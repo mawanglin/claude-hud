@@ -1,5 +1,5 @@
 import { ask, finish, open, type Ask, type Output, type Paths, type Probe } from "./channel.ts";
-import { detectHost, deriveHostAuthInfo, mergeCodexMeta, mergeHostAgents, normalizeStdin } from "./host.ts";
+import { detectHost, deriveHostAuthInfo, enrichHostStdin, mergeCodexMeta, mergeHostAgents, normalizeStdin } from "./host.ts";
 import { getUsageFromStdin, isContextUnreported } from "./stdin.ts";
 import { addSubagentEfforts, parseTranscript } from "./transcript.ts";
 import { renderLines } from "./render/index.ts";
@@ -26,11 +26,12 @@ import type { StdinData, TranscriptData } from "./types.ts";
 const EMPTY_TRANSCRIPT: TranscriptData = { tools: [], skills: [], mcpServers: [], mcpErrors: [], agents: [], todos: [] };
 const NO_COUNTS: ConfigCounts = { claudeMdCount: 0, rulesCount: 0, mcpCount: 0, hooksCount: 0 };
 
-function needsTranscript(config: HudConfig, stdin: StdinData): boolean {
+function needsTranscript(config: HudConfig, stdin: StdinData, host: "claude" | "agy" | "codex"): boolean {
   const d = config.display;
   return d.showTools || d.showSkills || d.showMcp || d.showAgents || d.showTodos
     || d.showConfigCounts || d.showSessionTokens || d.showLastTurnTokens || d.showCompactions || d.showAdvisor
     || d.showSessionStartDate || d.showLastResponseAt || d.showEffortLevel
+    || (host !== "claude" && (d.showCacheHitRate || (d.showDuration && typeof stdin.cost?.total_duration_ms !== "number")))
     || d.modelSource !== "stdin"
     || isContextUnreported(stdin);
 }
@@ -84,14 +85,15 @@ export async function renderStdin(rawStdin: StdinData, config: HudConfig, { ask,
     }
     return data;
   };
-  const shouldReadTranscript = files && (host === "codex" || needsTranscript(config, baseStdin));
+  const shouldReadTranscript = files && (host === "codex" || needsTranscript(config, baseStdin, host));
   const [answers, rawTranscript, gitStatus] = await Promise.all([
     ask(facts),
     shouldReadTranscript ? readTranscript() : EMPTY_TRANSCRIPT,
     resolveVcsStatus(config, ask, baseStdin.cwd, baseStdin.workspace?.repo),
   ]);
 
-  const stdin = host === "codex" ? mergeCodexMeta(baseStdin, rawTranscript.codexMeta) : baseStdin;
+  const mergedStdin = host === "codex" ? mergeCodexMeta(baseStdin, rawTranscript.codexMeta) : baseStdin;
+  const stdin = enrichHostStdin(mergedStdin, rawTranscript, host, now);
   const transcript = host === "agy" ? mergeHostAgents(stdin, rawTranscript, now) : rawTranscript;
   const stdinUsage = host === "codex" ? getUsageFromStdin(stdin, now) : initialStdinUsage;
   const effectiveColumns = columns ?? (typeof stdin.terminal_width === "number" && stdin.terminal_width > 0 ? stdin.terminal_width : null);

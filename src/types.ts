@@ -104,6 +104,9 @@ export interface CodexTranscriptMeta {
   effort?: string;
   contextWindowSize?: number;
   contextTokens?: number;
+  lastUncachedInputTokens?: number;
+  lastCachedInputTokens?: number;
+  lastCacheWriteTokens?: number;
   totalInputTokens?: number;
   totalOutputTokens?: number;
   lastOutputTokens?: number;

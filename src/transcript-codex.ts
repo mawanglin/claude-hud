@@ -1,5 +1,6 @@
 import { sanitizeTranscriptModel } from './model-source.ts';
 import type {
+  AgentEntry,
   CodexTranscriptMeta,
   RateLimitWindow,
   SessionTokenUsage,
@@ -12,9 +13,24 @@ import { truncateString } from './utils/truncate.ts';
 
 const TOOLS_KEPT = 20;
 const TOOLS_TRACKED = 256;
+const AGENTS_KEPT = 10;
+const SKILLS_MAX = 32;
 const NAME_MAX_LEN = 64;
 const MCP_ERRORS_MAX = 64;
 const MCP_TOOL = /^mcp__(.+?)__(.+)$/;
+const SKILL_MD_RE = /(?:^|[\s"'`(/\\])(?:[^\s"'`]*[/\\])?([^/\\\s"'`]+)[/\\]SKILL\.md\b/gi;
+const SUBAGENT_XML_NAME_RE = /<agent\b[^>]*\bname="([^"]+)"/gi;
+const CODEX_AGENT_DONE_KINDS = new Set([
+  'completed',
+  'closed',
+  'finished',
+  'stopped',
+  'exited',
+  'failed',
+  'errored',
+  'cancelled',
+  'terminated',
+]);
 
 const ZERO_USAGE: SessionTokenUsage = { inputTokens: 0, outputTokens: 0, cacheCreationTokens: 0, cacheReadTokens: 0 };
 
@@ -134,6 +150,10 @@ interface CodexRolloutEntry {
 
 export interface CodexSavedState {
   tools: Array<[string, ToolEntry]>;
+  agents?: Array<[string, AgentEntry]>;
+  agentKeyByAlias?: Array<[string, string]>;
+  agentPathByKey?: Array<[string, string]>;
+  skills?: string[];
   mcpServers: string[];
   mcpErrors: string[];
   todos: TodoItem[];
@@ -143,12 +163,23 @@ export interface CodexSavedState {
   data: TranscriptData;
 }
 
+function agentShortName(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim().replace(/^\/+/, '');
+  const parts = trimmed.split('/').filter(Boolean);
+  return cleanName(parts.at(-1) ?? trimmed);
+}
+
 /**
  * Incremental parser for OpenAI Codex CLI rollout JSONL logs (`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`).
- * Extracts model, effort, context window usage, 5h/7d rate limits, tools, plans/todos, and token totals.
+ * Extracts model, effort, context window usage, 5h/7d rate limits, tools, agents, skills, plans/todos, and token totals.
  */
 export class CodexTranscriptParser {
   private tools = new Map<string, ToolEntry>();
+  private agents = new Map<string, AgentEntry>();
+  private agentKeyByAlias = new Map<string, string>();
+  private agentPathByKey = new Map<string, string>();
+  private skills = new Set<string>();
   private mcpServers = new Set<string>();
   private mcpErrors = new Set<string>();
   private todos: TodoItem[] = [];
@@ -164,6 +195,60 @@ export class CodexTranscriptParser {
     todos: [],
     compactionCount: 0,
   };
+
+  private registerAgentAliases(key: string, aliases: Array<string | undefined>): void {
+    for (const alias of aliases) {
+      if (!alias) continue;
+      const cleaned = alias.trim();
+      if (!cleaned) continue;
+      this.agentKeyByAlias.set(cleaned, key);
+      if (cleaned.startsWith('/')) {
+        this.agentPathByKey.set(key, cleaned);
+        const short = agentShortName(cleaned);
+        if (short) this.agentKeyByAlias.set(short, key);
+      }
+    }
+    cap(this.agentKeyByAlias, AGENTS_KEPT * 4);
+    cap(this.agentPathByKey, AGENTS_KEPT * 2);
+  }
+
+  private findAgentKey(aliases: Array<string | undefined>): string | undefined {
+    for (const alias of aliases) {
+      if (!alias) continue;
+      const cleaned = alias.trim();
+      if (!cleaned) continue;
+      if (this.agents.has(cleaned)) return cleaned;
+      const mapped = this.agentKeyByAlias.get(cleaned);
+      if (mapped && this.agents.has(mapped)) return mapped;
+      const short = agentShortName(cleaned);
+      if (short) {
+        const shortMapped = this.agentKeyByAlias.get(short);
+        if (shortMapped && this.agents.has(shortMapped)) return shortMapped;
+      }
+    }
+    return undefined;
+  }
+
+  private markAgentCompleted(aliases: Array<string | undefined>, at: Date): void {
+    const key = this.findAgentKey(aliases);
+    if (!key) return;
+    const agent = this.agents.get(key);
+    if (agent && agent.status === 'running') {
+      agent.status = 'completed';
+      agent.endTime = at;
+    }
+  }
+
+  private recordSkillsFromText(raw: unknown): void {
+    if (typeof raw !== 'string' || !raw.includes('SKILL.md')) return;
+    for (const match of raw.matchAll(SKILL_MD_RE)) {
+      const skill = cleanName(match[1]);
+      if (skill) {
+        this.skills.add(skill);
+        cap(this.skills, SKILLS_MAX);
+      }
+    }
+  }
 
   line(raw: string): void {
     let entry: CodexRolloutEntry | null = null;
@@ -197,6 +282,29 @@ export class CodexTranscriptParser {
       case 'response_item':
         this.onResponseItem(payload, validAt);
         break;
+      case 'world_state':
+        this.onWorldState(payload, validAt);
+        break;
+    }
+  }
+
+  private onWorldState(payload: Record<string, unknown>, at: Date | null): void {
+    const state = payload.state as { environments?: { subagents?: unknown } } | undefined;
+    const subagentsXml = state?.environments?.subagents;
+    if (typeof subagentsXml !== 'string') return;
+    const active = new Set<string>();
+    for (const match of subagentsXml.matchAll(SUBAGENT_XML_NAME_RE)) {
+      active.add(match[1]);
+    }
+    const doneAt = at ?? new Date();
+    for (const [key, agentPath] of this.agentPathByKey.entries()) {
+      if (!active.has(agentPath)) {
+        const agent = this.agents.get(key);
+        if (agent && agent.status === 'running') {
+          agent.status = 'completed';
+          agent.endTime = doneAt;
+        }
+      }
     }
   }
 
@@ -247,9 +355,15 @@ export class CodexTranscriptParser {
 
     if (rawUsage) {
       const ctx = count(rawUsage.input_tokens);
+      const split = toSessionUsage(rawUsage);
       if (ctx > 0) {
         this.meta.contextTokens = ctx;
         this.data.contextTokens = ctx;
+        if (split) {
+          this.meta.lastUncachedInputTokens = split.inputTokens;
+          this.meta.lastCachedInputTokens = split.cacheReadTokens;
+          this.meta.lastCacheWriteTokens = split.cacheCreationTokens;
+        }
       }
       this.meta.lastOutputTokens = count(rawUsage.output_tokens);
     }
@@ -284,6 +398,13 @@ export class CodexTranscriptParser {
       }
       return;
     }
+    if (eventType === 'item_completed') {
+      const item = payload.item as Record<string, unknown> | undefined;
+      if (item && item.type === 'SubAgentActivity') {
+        this.onSubAgentActivity(item, at);
+      }
+      return;
+    }
     if (eventType !== 'token_count') return;
 
     if (at) this.data.lastAssistantResponseAt = at;
@@ -308,6 +429,9 @@ export class CodexTranscriptParser {
         if (ctx > 0) {
           this.meta.contextTokens = ctx;
           this.data.contextTokens = ctx;
+          this.meta.lastUncachedInputTokens = last.inputTokens;
+          this.meta.lastCachedInputTokens = last.cacheReadTokens;
+          this.meta.lastCacheWriteTokens = last.cacheCreationTokens;
         }
         this.meta.lastOutputTokens = count(info.last_token_usage?.output_tokens);
       }
@@ -340,16 +464,68 @@ export class CodexTranscriptParser {
     }
   }
 
+  private onSubAgentActivity(item: Record<string, unknown>, at: Date | null): void {
+    const nowAt = at ?? new Date();
+    const callId = cleanText(item.id);
+    const agentPath = cleanText(item.agent_path);
+    const threadId = cleanText(item.agent_thread_id);
+    const kind = typeof item.kind === 'string' ? item.kind.toLowerCase() : '';
+    const model = sanitizeTranscriptModel(item.model);
+    const effort = cleanName(item.reasoning_effort);
+
+    let key = this.findAgentKey([callId, agentPath, threadId]);
+    if (!key) {
+      key = callId ?? agentPath ?? threadId;
+      if (!key) return;
+      this.agents.set(key, {
+        id: key,
+        type: agentShortName(agentPath) ?? 'subagent',
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
+        ...(threadId ? { agentId: threadId } : {}),
+        status: 'running',
+        startTime: nowAt,
+        background: true,
+      });
+      cap(this.agents, AGENTS_KEPT);
+    }
+
+    const agent = this.agents.get(key);
+    if (!agent) return;
+    if (model && !agent.model) agent.model = model;
+    if (effort && !agent.effort) agent.effort = effort;
+    if (threadId && !agent.agentId) agent.agentId = threadId;
+    this.registerAgentAliases(key, [callId, agentPath, threadId]);
+
+    if (CODEX_AGENT_DONE_KINDS.has(kind)) {
+      agent.status = 'completed';
+      agent.endTime = nowAt;
+    }
+  }
+
   private onResponseItem(payload: Record<string, unknown>, at: Date | null): void {
     const itemType = typeof payload.type === 'string' ? payload.type : '';
     const nowAt = at ?? new Date();
+
+    if (itemType === 'agent_message') {
+      const author = cleanText(payload.author);
+      const parts = Array.isArray(payload.content) ? payload.content as Array<{ text?: unknown }> : [];
+      const text = parts.map((p) => (typeof p?.text === 'string' ? p.text : '')).join('\n');
+      if (author && /Message Type:\s*(?:FINAL|COMPLETED)\b/i.test(text)) {
+        this.markAgentCompleted([author], nowAt);
+      }
+      return;
+    }
 
     if (itemType === 'function_call' || itemType === 'custom_tool_call') {
       const callId = cleanText(payload.call_id ?? payload.id);
       const toolName = cleanName(payload.name);
       if (!callId || !toolName) return;
 
-      const args = parseJsonObject(payload.arguments ?? payload.input);
+      const rawArg = payload.arguments ?? payload.input;
+      this.recordSkillsFromText(rawArg);
+      const args = parseJsonObject(rawArg);
+
       if (toolName === 'update_plan' && Array.isArray(args?.plan)) {
         const nextTodos: TodoItem[] = [];
         for (const item of args.plan as Array<{ step?: unknown; status?: unknown }>) {
@@ -358,6 +534,37 @@ export class CodexTranscriptParser {
           if (content && status) nextTodos.push({ content, status });
         }
         this.todos = nextTodos;
+        return;
+      }
+
+      if (toolName === 'spawn_agent') {
+        const rawTask = cleanText(args?.task_name ?? args?.agent_type ?? args?.role ?? args?.nickname);
+        const type = agentShortName(rawTask) ?? 'subagent';
+        const description = cleanText(args?.description ?? args?.summary)?.slice(0, 80);
+        const model = sanitizeTranscriptModel(args?.model);
+        const effort = cleanName(args?.reasoning_effort ?? args?.effort);
+        this.agents.set(callId, {
+          id: callId,
+          type,
+          ...(model ? { model } : {}),
+          ...(effort ? { effort } : {}),
+          ...(description ? { description } : {}),
+          status: 'running',
+          startTime: nowAt,
+          background: true,
+        });
+        cap(this.agents, AGENTS_KEPT);
+        this.registerAgentAliases(callId, [callId, rawTask, rawTask && !rawTask.startsWith('/') ? `/root/${rawTask}` : undefined]);
+        return;
+      }
+
+      if (toolName === 'close_agent' || toolName === 'kill_agent' || toolName === 'terminate_agent') {
+        this.markAgentCompleted([
+          cleanText(args?.id),
+          cleanText(args?.agent_id),
+          cleanText(args?.target),
+          cleanText(args?.task_name),
+        ], nowAt);
         return;
       }
 
@@ -378,6 +585,21 @@ export class CodexTranscriptParser {
     if (itemType === 'function_call_output' || itemType === 'custom_tool_call_output') {
       const callId = cleanText(payload.call_id);
       if (!callId) return;
+
+      const agent = this.agents.get(callId);
+      if (agent) {
+        const parsedOut = parseJsonObject(payload.output);
+        const outPath = cleanText(parsedOut?.task_name ?? parsedOut?.agent_path);
+        const outId = cleanText(parsedOut?.agent_id ?? parsedOut?.id);
+        if (outId && !agent.agentId) agent.agentId = outId;
+        this.registerAgentAliases(callId, [outPath, outId]);
+        if (outputLooksErrored(payload.output)) {
+          agent.status = 'completed';
+          agent.endTime = nowAt;
+        }
+        return;
+      }
+
       const tool = this.tools.get(callId);
       if (!tool) return;
       const failed = outputLooksErrored(payload.output);
@@ -396,6 +618,10 @@ export class CodexTranscriptParser {
   save(): CodexSavedState {
     return {
       tools: [...this.tools],
+      agents: [...this.agents],
+      agentKeyByAlias: [...this.agentKeyByAlias],
+      agentPathByKey: [...this.agentPathByKey],
+      skills: [...this.skills],
       mcpServers: [...this.mcpServers],
       mcpErrors: [...this.mcpErrors],
       todos: this.todos,
@@ -409,6 +635,10 @@ export class CodexTranscriptParser {
   static load(s: CodexSavedState): CodexTranscriptParser {
     const parser = new CodexTranscriptParser();
     parser.tools = new Map(s.tools);
+    parser.agents = new Map(s.agents ?? []);
+    parser.agentKeyByAlias = new Map(s.agentKeyByAlias ?? []);
+    parser.agentPathByKey = new Map(s.agentPathByKey ?? []);
+    parser.skills = new Set(s.skills ?? []);
     parser.mcpServers = new Set(s.mcpServers);
     parser.mcpErrors = new Set(s.mcpErrors);
     parser.todos = s.todos;
@@ -423,8 +653,8 @@ export class CodexTranscriptParser {
     return {
       ...this.data,
       tools: [...this.tools.values()].slice(-TOOLS_KEPT),
-      agents: [],
-      skills: [],
+      agents: [...this.agents.values()],
+      skills: [...this.skills],
       mcpServers: [...this.mcpServers],
       mcpErrors: [...this.mcpErrors],
       todos: this.todos,

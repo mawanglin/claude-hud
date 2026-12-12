@@ -6,8 +6,12 @@ import { truncateString } from './utils/truncate.ts';
 const TOOLS_KEPT = 20;
 const TOOLS_TRACKED = 256;
 const AGENTS_KEPT = 10;
+const SKILLS_MAX = 32;
 const NAME_MAX_LEN = 64;
 const MCP_ERRORS_MAX = 64;
+const SKILL_MD_PATH = /(?:^|[/\\])([^/\\]+)[/\\]SKILL\.md$/i;
+const CONVERSATION_ID_RE = /"conversationId"\s*:\s*"([0-9a-f-]{8,})"/i;
+const SUBAGENT_SENDER_RE = /\bsender=([0-9a-f]{8}-[0-9a-f-]{8,})(?!\/task-)\b/gi;
 
 const ZERO_USAGE: SessionTokenUsage = { inputTokens: 0, outputTokens: 0, cacheCreationTokens: 0, cacheReadTokens: 0 };
 const USAGE_FIELDS = Object.keys(ZERO_USAGE) as (keyof SessionTokenUsage)[];
@@ -62,12 +66,19 @@ interface AgyStepEntry {
   status?: unknown;
   exit_code?: unknown;
   created_at?: unknown;
+  content?: unknown;
   model?: unknown;
   input_tokens?: unknown;
   cache_read_tokens?: unknown;
   cache_creation_tokens?: unknown;
   output_tokens?: unknown;
   tool_calls?: AgyToolCall[];
+}
+
+function extractSkillFromPath(rawPath: string | undefined): string | undefined {
+  if (!rawPath) return undefined;
+  const match = SKILL_MD_PATH.exec(rawPath.trim());
+  return match ? cleanName(match[1]) : undefined;
 }
 
 function agyToolTarget(toolName: string, args: Record<string, unknown> | undefined): string | undefined {
@@ -114,10 +125,18 @@ function mapStepStatus(status: unknown): TodoItem['status'] | null {
   }
 }
 
+export interface AgyPendingStep {
+  kind: 'tool' | 'subagent' | 'ignore';
+  id?: string;
+}
+
 export interface AgySavedState {
   tools: Array<[string, ToolEntry]>;
-  pendingToolIds: string[];
+  pendingSteps?: AgyPendingStep[];
+  pendingToolIds?: string[];
   agents: Array<[string, AgentEntry]>;
+  agentIdByConversation?: Array<[string, string]>;
+  skills?: string[];
   mcpServers: string[];
   mcpErrors: string[];
   todos: TodoItem[];
@@ -134,8 +153,10 @@ export interface AgySavedState {
  */
 export class AgyTranscriptParser {
   private tools = new Map<string, ToolEntry>();
-  private pendingToolIds: string[] = [];
+  private pendingSteps: AgyPendingStep[] = [];
   private agents = new Map<string, AgentEntry>();
+  private agentIdByConversation = new Map<string, string>();
+  private skills = new Set<string>();
   private mcpServers = new Set<string>();
   private mcpErrors = new Set<string>();
   private todos: TodoItem[] = [];
@@ -152,6 +173,15 @@ export class AgyTranscriptParser {
     todos: [],
     compactionCount: 0,
   };
+
+  private completeAgentByConversation(conversationId: string, at: Date): void {
+    const key = this.agentIdByConversation.get(conversationId);
+    const agent = key ? this.agents.get(key) : [...this.agents.values()].find((a) => a.agentId === conversationId);
+    if (agent && agent.status === 'running') {
+      agent.status = 'completed';
+      agent.endTime = at;
+    }
+  }
 
   line(raw: string): void {
     let entry: AgyStepEntry | null = null;
@@ -177,27 +207,60 @@ export class AgyTranscriptParser {
       return;
     }
 
+    if (type === 'SYSTEM_MESSAGE') {
+      if (typeof entry.content === 'string') {
+        const completedAt = validAt ?? new Date();
+        for (const match of entry.content.matchAll(SUBAGENT_SENDER_RE)) {
+          this.completeAgentByConversation(match[1], completedAt);
+        }
+      }
+      return;
+    }
+
     if (type === 'PLANNER_RESPONSE') {
       this.onPlannerResponse(entry, validAt);
       return;
     }
 
-    // Subsequent tool execution steps complete the pending tool calls in order.
-    if (this.pendingToolIds.length > 0 && type !== 'SYSTEM_MESSAGE') {
+    // Subsequent tool execution steps complete the pending tool/subagent calls in order.
+    if (this.pendingSteps.length > 0) {
       const done = entry.status === 'DONE' || entry.status === 'ERROR' || entry.status === 'FAILED' || entry.status === 'CANCELLED';
       if (done) {
-        const id = this.pendingToolIds.shift()!;
-        const tool = this.tools.get(id);
+        const step = this.pendingSteps.shift()!;
         const failed = entry.status === 'ERROR' || entry.status === 'FAILED'
           || (typeof entry.exit_code === 'number' && entry.exit_code !== 0);
-        if (tool) {
-          tool.status = failed ? 'error' : 'completed';
-          tool.endTime = validAt ?? new Date();
-          if (tool.name.startsWith('mcp:') && failed) {
-            this.mcpErrors.add(tool.name.slice(4));
-            cap(this.mcpErrors, MCP_ERRORS_MAX);
-          } else if (tool.name.startsWith('mcp:') && !failed) {
-            this.mcpErrors.delete(tool.name.slice(4));
+        const doneAt = validAt ?? new Date();
+
+        if (step.kind === 'subagent' && step.id) {
+          const agent = this.agents.get(step.id);
+          if (agent) {
+            if (typeof entry.content === 'string') {
+              const convMatch = CONVERSATION_ID_RE.exec(entry.content);
+              if (convMatch) {
+                agent.agentId = convMatch[1];
+                this.agentIdByConversation.set(convMatch[1], agent.id);
+                cap(this.agentIdByConversation, AGENTS_KEPT * 2);
+              }
+            }
+            if (failed) {
+              agent.status = 'completed';
+              agent.endTime = doneAt;
+            }
+          }
+          return;
+        }
+
+        if (step.kind === 'tool' && step.id) {
+          const tool = this.tools.get(step.id);
+          if (tool) {
+            tool.status = failed ? 'error' : 'completed';
+            tool.endTime = doneAt;
+            if (tool.name.startsWith('mcp:') && failed) {
+              this.mcpErrors.add(tool.name.slice(4));
+              cap(this.mcpErrors, MCP_ERRORS_MAX);
+            } else if (tool.name.startsWith('mcp:') && !failed) {
+              this.mcpErrors.delete(tool.name.slice(4));
+            }
           }
         }
       }
@@ -226,16 +289,17 @@ export class AgyTranscriptParser {
       if (contextTokens > 0) this.data.contextTokens = contextTokens;
     }
 
-    // Any previous pending tools from an earlier planner response have finished by now.
+    // Any previous pending synchronous tools from an earlier planner response have finished by now.
     const nowAt = at ?? new Date();
-    for (const staleId of this.pendingToolIds) {
-      const stale = this.tools.get(staleId);
-      if (stale && stale.status === 'running') {
-        stale.status = 'completed';
-        stale.endTime = nowAt;
+    for (const stale of this.pendingSteps) {
+      if (stale.kind !== 'tool' || !stale.id) continue;
+      const tool = this.tools.get(stale.id);
+      if (tool && tool.status === 'running') {
+        tool.status = 'completed';
+        tool.endTime = nowAt;
       }
     }
-    this.pendingToolIds = [];
+    this.pendingSteps = [];
 
     if (!Array.isArray(entry.tool_calls)) return;
     for (const call of entry.tool_calls) {
@@ -254,6 +318,7 @@ export class AgyTranscriptParser {
           }
           this.todos = nextTodos;
         }
+        this.pendingSteps.push({ kind: 'ignore' });
         continue;
       }
 
@@ -269,7 +334,37 @@ export class AgyTranscriptParser {
           background: true,
         });
         cap(this.agents, AGENTS_KEPT);
+        this.pendingSteps.push({ kind: 'subagent', id });
         continue;
+      }
+
+      if (toolName === 'manage_subagents') {
+        const action = cleanName(args?.Action);
+        if (action === 'kill_all') {
+          for (const agent of this.agents.values()) {
+            if (agent.status === 'running') {
+              agent.status = 'completed';
+              agent.endTime = nowAt;
+            }
+          }
+        } else if (action === 'kill') {
+          const ids = unwrapAgyArg(args?.ConversationIds);
+          if (Array.isArray(ids)) {
+            for (const cid of ids) {
+              if (typeof cid === 'string' && cid.trim()) {
+                this.completeAgentByConversation(cid.trim(), nowAt);
+              }
+            }
+          }
+        }
+      }
+
+      if (toolName === 'read_file') {
+        const skill = extractSkillFromPath(cleanText(args?.Path ?? args?.path ?? args?.file_path));
+        if (skill) {
+          this.skills.add(skill);
+          cap(this.skills, SKILLS_MAX);
+        }
       }
 
       const id = `agy-tool-${++this.seq}`;
@@ -288,7 +383,7 @@ export class AgyTranscriptParser {
         status: 'running',
         startTime: nowAt,
       });
-      this.pendingToolIds.push(id);
+      this.pendingSteps.push({ kind: 'tool', id });
       cap(this.tools, TOOLS_TRACKED);
     }
   }
@@ -296,8 +391,10 @@ export class AgyTranscriptParser {
   save(): AgySavedState {
     return {
       tools: [...this.tools],
-      pendingToolIds: [...this.pendingToolIds],
+      pendingSteps: [...this.pendingSteps],
       agents: [...this.agents],
+      agentIdByConversation: [...this.agentIdByConversation],
+      skills: [...this.skills],
       mcpServers: [...this.mcpServers],
       mcpErrors: [...this.mcpErrors],
       todos: this.todos,
@@ -312,8 +409,12 @@ export class AgyTranscriptParser {
   static load(s: AgySavedState): AgyTranscriptParser {
     const parser = new AgyTranscriptParser();
     parser.tools = new Map(s.tools);
-    parser.pendingToolIds = [...s.pendingToolIds];
+    parser.pendingSteps = Array.isArray(s.pendingSteps)
+      ? [...s.pendingSteps]
+      : (s.pendingToolIds ?? []).map((id) => ({ kind: 'tool' as const, id }));
     parser.agents = new Map(s.agents);
+    parser.agentIdByConversation = new Map(s.agentIdByConversation ?? []);
+    parser.skills = new Set(s.skills ?? []);
     parser.mcpServers = new Set(s.mcpServers);
     parser.mcpErrors = new Set(s.mcpErrors);
     parser.todos = s.todos;
@@ -330,7 +431,7 @@ export class AgyTranscriptParser {
       ...this.data,
       tools: [...this.tools.values()].slice(-TOOLS_KEPT),
       agents: [...this.agents.values()],
-      skills: [],
+      skills: [...this.skills],
       mcpServers: [...this.mcpServers],
       mcpErrors: [...this.mcpErrors],
       todos: this.todos,
