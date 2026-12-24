@@ -30,7 +30,7 @@ function needsTranscript(config: HudConfig, stdin: StdinData, host: "claude" | "
   const d = config.display;
   return d.showTools || d.showSkills || d.showMcp || d.showAgents || d.showTodos
     || d.showConfigCounts || d.showSessionTokens || d.showLastTurnTokens || d.showCompactions || d.showAdvisor
-    || d.showSessionStartDate || d.showLastResponseAt || d.showEffortLevel
+    || d.showSessionStartDate || d.showLastResponseAt || d.showEffortLevel || d.showAgentCount || d.showWorkflowCount
     || (host !== "claude" && (d.showCacheHitRate || (d.showDuration && typeof stdin.cost?.total_duration_ms !== "number")))
     || d.modelSource !== "stdin"
     || isContextUnreported(stdin);
